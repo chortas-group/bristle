@@ -70,7 +70,7 @@ impl Ram {
         let yo = sysinfo::get_current_pid().ok();
         let mi_usuario = yo.and_then(|p| self.sys.process(p)).and_then(|p| p.user_id()).cloned();
 
-        // Nunca ofrecemos cerrar la terminal desde la que se ejecuta Sweepr (ni lo que hay por encima).
+        // Nunca ofrecemos cerrar la terminal desde la que se ejecuta Bristle (ni lo que hay por encima).
         let mut antepasados = Vec::new();
         let mut actual = yo;
         while let Some(pid) = actual {

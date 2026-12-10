@@ -18,6 +18,8 @@ pub struct Ajustes {
     /// Los programas que usen menos RAM que esto no salen en la lista.
     pub ram_minimo_mb: u32,
     pub buscar_al_abrir: bool,
+    /// Pestaña con la que se abre el programa: false = Disco, true = Memoria RAM.
+    pub inicio_ram: bool,
     /// Última versión cuyas novedades se han visto (para el punto naranja).
     pub novedades_vistas: String,
 }
@@ -33,6 +35,7 @@ impl Default for Ajustes {
             intervalo_ram: 3,
             ram_minimo_mb: 50,
             buscar_al_abrir: true,
+            inicio_ram: false,
             novedades_vistas: String::new(),
         }
     }
@@ -48,7 +51,7 @@ impl Ajustes {
         } else {
             var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))?
         };
-        Some(base.join("sweepr").join("ajustes.json"))
+        Some(base.join("bristle").join("ajustes.json"))
     }
 
     pub fn cargar() -> Self {
@@ -76,6 +79,7 @@ impl Ajustes {
             intervalo_ram: num("intervalo_ram", d.intervalo_ram).clamp(1, 30),
             ram_minimo_mb: num("ram_minimo_mb", d.ram_minimo_mb).min(500),
             buscar_al_abrir: v["buscar_al_abrir"].as_bool().unwrap_or(d.buscar_al_abrir),
+            inicio_ram: v["inicio_ram"].as_bool().unwrap_or(d.inicio_ram),
             novedades_vistas: v["novedades_vistas"].as_str().unwrap_or("").to_string(),
         };
         // «Crítico» siempre por encima de «alto».
@@ -94,6 +98,7 @@ impl Ajustes {
             "intervalo_ram": self.intervalo_ram,
             "ram_minimo_mb": self.ram_minimo_mb,
             "buscar_al_abrir": self.buscar_al_abrir,
+            "inicio_ram": self.inicio_ram,
             "novedades_vistas": self.novedades_vistas,
         }))
         .unwrap_or_default()

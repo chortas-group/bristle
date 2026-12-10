@@ -141,6 +141,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bristle"
+version = "0.5.0"
+dependencies = [
+ "eframe",
+ "egui_extras",
+ "rayon",
+ "self-replace",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "winreg",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2382,20 +2396,6 @@ checksum = "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e"
 dependencies = [
  "kurbo",
  "siphasher",
-]
-
-[[package]]
-name = "sweepr"
-version = "0.4.0"
-dependencies = [
- "eframe",
- "egui_extras",
- "rayon",
- "self-replace",
- "serde_json",
- "sha2",
- "sysinfo",
- "winreg",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! Modo terminal (`sweepr --terminal`): lo mismo que la ventana, con texto y números.
+//! Modo terminal (`bristle --terminal`): lo mismo que la ventana, con texto y números.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ pub fn disco(carpetas: Vec<PathBuf>, solo_ver: bool) {
         eprintln!("No encuentro tu carpeta personal.");
         std::process::exit(1);
     };
-    println!("sweepr {VERSION} · escaneo del equipo\n");
+    println!("bristle {VERSION} · escaneo del equipo\n");
 
     let rutas: Vec<PathBuf> = if carpetas.is_empty() {
         let discos = escaneo::discos();
@@ -117,7 +117,7 @@ pub fn disco(carpetas: Vec<PathBuf>, solo_ver: bool) {
         println!();
     }
     if !informe.consejos.is_empty() {
-        println!("Consejos (esto no lo borra Sweepr)");
+        println!("Consejos (esto no lo borra Bristle)");
         for c in &informe.consejos {
             println!("   · {} — {}: {}", c.titulo, tamano(c.bytes), c.detalle);
         }
@@ -173,7 +173,7 @@ pub fn ram(filtro: Option<&str>, solo_ver: bool) {
         std::process::exit(1);
     };
     let antes = ram.memoria();
-    println!("sweepr {VERSION} · memoria RAM\n");
+    println!("bristle {VERSION} · memoria RAM\n");
     println!(
         "En uso: {} de {} ({} %) · disponible: {}\n",
         tamano(antes.usada()),

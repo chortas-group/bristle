@@ -5,8 +5,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NOMBRE: &str = "Sweepr";
-const BIN: &str = "sweepr";
+const NOMBRE: &str = "Bristle";
+const BIN: &str = "bristle";
 #[cfg(any(windows, target_os = "macos"))]
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -151,7 +151,7 @@ fn png(ancho: u32, alto: u32, rgba: &[u8]) -> Vec<u8> {
 // ───────────────────────────── Windows ─────────────────────────────
 
 #[cfg(windows)]
-const CLAVE_REGISTRO: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweepr";
+const CLAVE_REGISTRO: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Bristle";
 
 #[cfg(windows)]
 fn acceso_directo() -> Result<PathBuf, String> {

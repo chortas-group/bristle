@@ -37,14 +37,14 @@ const AMBAR: Color32 = Color32::from_rgb(251, 191, 36);
 pub fn abrir(en_ram: bool) -> eframe::Result {
     let opciones = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Sweepr")
+            .with_title("Bristle")
             .with_icon(logo::icono(4))
             .with_inner_size([1020.0, 760.0])
             .with_min_inner_size([720.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Sweepr",
+        "Bristle",
         opciones,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -151,7 +151,7 @@ impl App {
     fn nueva(en_ram: bool, ctx: egui::Context) -> Self {
         let ajustes = Ajustes::cargar();
         let mut app = App {
-            pestana: if en_ram { Pestana::Ram } else { Pestana::Disco },
+            pestana: if en_ram || ajustes.inicio_ram { Pestana::Ram } else { Pestana::Disco },
             lugares: Lugares::detectar(),
             discos: escaneo::discos().into_iter().map(|d| (d, true)).collect(),
             escaneo: None,
@@ -394,7 +394,7 @@ impl App {
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("Sweepr").size(20.0).strong());
+                ui.label(RichText::new("Bristle").size(20.0).strong());
                 ui.label(RichText::new(format!("v{VERSION}")).size(11.0).color(SUAVE));
             });
             ui.add_space(24.0);
@@ -498,7 +498,7 @@ impl App {
         ui.label(RichText::new("Recupera espacio en tu equipo").size(28.0).strong());
         ui.label(
             RichText::new(
-                "Sweepr revisa tus discos, te enseña en qué se va el espacio y te propone qué borrar: \
+                "Bristle revisa tus discos, te enseña en qué se va el espacio y te propone qué borrar: \
                  compilaciones viejas, cachés, restos de programas que ya no tienes, versiones antiguas \
                  y archivos grandes olvidados. No borra nada hasta que tú lo marques y lo confirmes.",
             )
@@ -616,7 +616,7 @@ impl App {
                 ui.add_space(14.0);
                 ui.label(RichText::new("Consejos").size(19.0).strong());
                 ui.label(
-                    RichText::new("Esto no lo borra Sweepr: necesita permisos de administrador o hacerse desde el propio programa.")
+                    RichText::new("Esto no lo borra Bristle: necesita permisos de administrador o hacerse desde el propio programa.")
                         .color(SUAVE),
                 );
                 ui.add_space(4.0);
@@ -626,7 +626,7 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new("Permisos de administrador").strong());
                                 let texto = if self.admin {
-                                    "Sweepr tiene permisos de administrador. Cada acción te pedirá doble confirmación."
+                                    "Bristle tiene permisos de administrador. Cada acción te pedirá doble confirmación."
                                 } else if self.elevando.is_some() {
                                     "Esperando a que aceptes la ventana de Windows…"
                                 } else {
@@ -868,13 +868,15 @@ impl App {
                     self.res_instalacion = None;
                     self.instalacion = Some(thread::spawn(instalar::instalar));
                 }
-                if self.copia_instalada
-                    && self.instalacion.is_none()
-                    && ui.button("Abrir la copia ya instalada").clicked()
-                {
-                    match instalar::abrir_instalada() {
-                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                        Err(e) => self.res_instalacion = Some(Err(e)),
+                if self.copia_instalada && self.instalacion.is_none() {
+                    if ui.button("Abrir la copia ya instalada").clicked() {
+                        match instalar::abrir_instalada() {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.res_instalacion = Some(Err(e)),
+                        }
+                    }
+                    if ui.button("Desinstalar la copia instalada").clicked() {
+                        self.confirmar_desinstalar = true;
                     }
                 }
             });
@@ -910,7 +912,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             tarjeta(ui, |ui| {
                 ui.label(RichText::new("Memoria RAM").size(17.0).strong());
-                ui.label(RichText::new("A partir de qué porcentaje de uso cambia de color.").color(SUAVE));
+                ui.label(RichText::new("A partir de qué porcentaje de uso cambia de color. Puedes arrastrar los puntos de la barra.").color(SUAVE));
                 ui.add_space(4.0);
                 egui::Grid::new("aj_ram").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                     ui.label("Alto (amarillo) desde");
@@ -931,12 +933,12 @@ impl App {
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                barra_zonas(ui, a.ram_alto, a.ram_critico);
+                barra_zonas(ui, &mut a.ram_alto, &mut a.ram_critico, 30);
             });
             ui.add_space(8.0);
             tarjeta(ui, |ui| {
                 ui.label(RichText::new("Disco").size(17.0).strong());
-                ui.label(RichText::new("A partir de qué porcentaje de ocupación avisa de que se está llenando.").color(SUAVE));
+                ui.label(RichText::new("A partir de qué porcentaje de ocupación avisa de que se está llenando. Puedes arrastrar los puntos de la barra.").color(SUAVE));
                 ui.add_space(4.0);
                 egui::Grid::new("aj_disco").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                     ui.label("Llenándose (amarillo) desde");
@@ -948,13 +950,23 @@ impl App {
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                barra_zonas(ui, a.disco_alto, a.disco_critico);
+                barra_zonas(ui, &mut a.disco_alto, &mut a.disco_critico, 50);
+            });
+            ui.add_space(8.0);
+            tarjeta(ui, |ui| {
+                ui.label(RichText::new("Al abrir").size(17.0).strong());
+                ui.label(RichText::new("La pestaña que se muestra por defecto cuando abres Bristle.").color(SUAVE));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut a.inicio_ram, false, "Disco");
+                    ui.selectable_value(&mut a.inicio_ram, true, "Memoria RAM");
+                });
             });
             ui.add_space(8.0);
             tarjeta(ui, |ui| {
                 ui.label(RichText::new("Actualizaciones").size(17.0).strong());
                 ui.add_space(2.0);
-                ui.checkbox(&mut a.buscar_al_abrir, "Buscar actualizaciones al abrir Sweepr");
+                ui.checkbox(&mut a.buscar_al_abrir, "Buscar actualizaciones al abrir Bristle");
                 if ui.button("Buscar ahora").clicked() {
                     self.act.buscar();
                 }
@@ -964,9 +976,6 @@ impl App {
                 if ui.button("Restaurar valores por defecto").clicked() {
                     let vistas = a.novedades_vistas.clone();
                     *a = Ajustes { novedades_vistas: vistas, ..Ajustes::default() };
-                }
-                if let Some(r) = Ajustes::ruta() {
-                    ui.label(RichText::new(r.display().to_string()).size(11.0).color(SUAVE));
                 }
             });
         });
@@ -1010,7 +1019,7 @@ impl App {
                 } else {
                     ui.heading("Última confirmación");
                     ui.label(format!("Vas a ejecutar: {}.", accion.titulo()));
-                    ui.colored_label(AMBAR, "Sweepr no puede deshacer esta acción. ¿Seguro que quieres hacerlo ahora?");
+                    ui.colored_label(AMBAR, "Bristle no puede deshacer esta acción. ¿Seguro que quieres hacerlo ahora?");
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1046,7 +1055,7 @@ impl App {
             let respuesta = egui::Modal::new(egui::Id::unique("reinicio")).show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.heading(format!("Actualización {version} descargada"));
-                ui.label("¿Reiniciar Sweepr ahora para instalarla? Si prefieres esperar, se instalará sola cuando cierres el programa.");
+                ui.label("¿Reiniciar Bristle ahora para instalarla? Si prefieres esperar, se instalará sola cuando cierres el programa.");
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Ahora no").clicked() {
@@ -1300,7 +1309,7 @@ fn icono_cat(c: Cat) -> egui::ImageSource<'static> {
 
 fn descripcion_cat(c: Cat) -> &'static str {
     match c {
-        Cat::Sistema => "El sistema operativo y sus archivos: Windows, archivo de paginación, hibernación, actualizaciones. Sweepr no lo toca.",
+        Cat::Sistema => "El sistema operativo y sus archivos: Windows, archivo de paginación, hibernación, actualizaciones. Bristle no lo toca.",
         Cat::Apps => "Programas instalados (Program Files, Aplicaciones…). Se quitan desinstalándolos desde el sistema.",
         Cat::Juegos => "Carpetas de juegos y lanzadores: Steam, Epic Games, Xbox, Riot…",
         Cat::DatosApps => "Datos, ajustes y cachés de tus programas (AppData, Library, carpetas ocultas). Aquí está casi todo lo que se puede limpiar.",
@@ -1308,7 +1317,7 @@ fn descripcion_cat(c: Cat) -> &'static str {
         Cat::Personal => "Documentos, descargas, fotos, vídeos y música.",
         Cat::Maquinas => "Discos de máquinas virtuales (VirtualBox, VMware…). Se borran desde su programa.",
         Cat::Otros => "Carpetas que no encajan en las demás categorías.",
-        Cat::SinAcceso => "Espacio que el sistema cuenta como usado pero que Sweepr no puede leer: carpetas protegidas, puntos de restauración, archivos del sistema.",
+        Cat::SinAcceso => "Espacio que el sistema cuenta como usado pero que Bristle no puede leer: carpetas protegidas, puntos de restauración, archivos del sistema.",
     }
 }
 
@@ -1849,20 +1858,32 @@ struct Version {
 /// De la más nueva a la más antigua.
 const HISTORIAL: &[Version] = &[
     Version {
+        num: "0.5.0",
+        fecha: "10 dic 2026 · 23:22",
+        titulo: "Bristle, y más control en Ajustes",
+        items: &[
+            "El programa se llama Bristle.",
+            "Los colores de la RAM y del disco se ajustan arrastrando los puntos de la barra, además de con los deslizadores.",
+            "Nuevo ajuste para elegir si se abre en Disco o en Memoria RAM.",
+            "Se puede desinstalar desde Ajustes también cuando abres otra copia que no es la instalada.",
+            "Novedades enseña la fecha y la hora de cada versión.",
+            "Acerca de explica qué es Chortas, sus cuatro ramas y qué hace Chortas Digital.",
+        ],
+    },
+    Version {
         num: "0.4.0",
-        fecha: "10 dic 2026",
+        fecha: "10 dic 2026 · 21:41",
         titulo: "Se instala y limpia los restos de programas",
         items: &[
-            "Nombre nuevo, para no confundirse con otros limpiadores que ya existían.",
             "Se puede instalar en el equipo (Windows, macOS y Linux): aparece en el menú Inicio, en Aplicaciones o en el lanzador y se abre buscando su nombre. También se desinstala desde Ajustes.",
             "Restos de programas desinstalados: carpetas de datos y configuración que quedaron por si volvías a instalarlos. Llevan un aviso «!» y puedes ver su contenido antes de borrar; los temporales, cachés y la papelera se limpian sin tanto aviso.",
             "La versión pasa a la izquierda, junto al nombre. Las actualizaciones viven ahora en Novedades, cuyo punto naranja avisa también cuando hay una versión nueva.",
-            "Cada versión de Novedades muestra su fecha de lanzamiento.",
+            "Cada versión de Novedades muestra el día y la hora de su lanzamiento, porque a veces salen varias el mismo día.",
         ],
     },
     Version {
         num: "0.3.1",
-        fecha: "10 dic 2026",
+        fecha: "10 dic 2026 · 21:27",
         titulo: "Ajustes y pulido",
         items: &[
             "Nueva pestaña Ajustes: zonas de color de la RAM y del disco (normal, alto y crítico), cada cuánto se actualiza la lista de RAM, tamaño mínimo de los programas y actualizaciones.",
@@ -1875,7 +1896,7 @@ const HISTORIAL: &[Version] = &[
     },
     Version {
         num: "0.3.0",
-        fecha: "10 dic 2026",
+        fecha: "10 dic 2026 · 21:13",
         titulo: "Actualizaciones, administrador y RAM por procesos",
         items: &[
             "Se actualiza solo: busca versiones nuevas al abrir, las descargas con un clic y se instalan al reiniciar o al cerrar. La descarga se verifica con SHA-256.",
@@ -1890,7 +1911,7 @@ const HISTORIAL: &[Version] = &[
     },
     Version {
         num: "0.2.0",
-        fecha: "10 dic 2026",
+        fecha: "10 dic 2026 · 20:53",
         titulo: "Interfaz nueva",
         items: &[
             "Tema oscuro con tarjetas, y un logo de píxeles: una escoba.",
@@ -1902,7 +1923,7 @@ const HISTORIAL: &[Version] = &[
     },
     Version {
         num: "0.1.0",
-        fecha: "9 dic 2026",
+        fecha: "10 dic 2026 · 20:46",
         titulo: "Escaneo completo del equipo",
         items: &[
             "Escanea los discos enteros y propone qué borrar, con el motivo de cada cosa: compilaciones, cachés, restos de programas desinstalados, versiones antiguas, emuladores y archivos grandes olvidados.",
@@ -1914,7 +1935,7 @@ const HISTORIAL: &[Version] = &[
     },
     Version {
         num: "0.0.1",
-        fecha: "9 dic 2026",
+        fecha: "10 dic 2026",
         titulo: "La primera versión, solo terminal",
         items: &[
             "Solo terminal, y solo tu carpeta personal.",
@@ -1974,36 +1995,93 @@ fn vista_acerca(ui: &mut egui::Ui, logo: &egui::TextureHandle) {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new("Sweepr").size(30.0).strong());
+                ui.label(RichText::new("Bristle").size(30.0).strong());
                 ui.label(RichText::new(format!("Versión {VERSION}")).color(SUAVE));
                 ui.label("Un proyecto de Chortas Digital.");
             });
         });
         ui.add_space(18.0);
         tarjeta(ui, |ui| {
-            ui.label(RichText::new("¿Tienes un proyecto en mente?").size(18.0).strong());
-            ui.label(
-                RichText::new("Webs para tu negocio, herramientas a medida e integraciones. Cuéntanos qué necesitas.")
-                    .color(SUAVE),
-            );
-            ui.add_space(6.0);
-            if ui.add(boton_principal("Visitar chortas.com", ACENTO, Color32::BLACK)).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://chortas.com"));
+            ui.label(RichText::new("Qué es Chortas").size(18.0).strong());
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(
+                RichText::new(
+                    "Chortas es un grupo de empresas tecnológicas que crea y mantiene servicios digitales propios y para otras empresas. \
+                     Se organiza en cuatro ramas:",
+                )
+                .color(SUAVE),
+            ).wrap());
+            ui.add_space(4.0);
+            for (nombre, texto) in [
+                ("Cloud", "infraestructura y servidores."),
+                ("Media", "productos y servicios para el público."),
+                ("Digital", "software, webs y herramientas para empresas."),
+                ("Security", "seguridad, auditorías y pruebas de intrusión."),
+            ] {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(nombre).strong().color(ACENTO));
+                    ui.add(egui::Label::new(RichText::new(texto).color(SUAVE)).wrap());
+                });
             }
+        });
+        ui.add_space(8.0);
+        tarjeta(ui, |ui| {
+            ui.label(RichText::new("Chortas Digital").size(18.0).strong());
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(
+                RichText::new(
+                    "Es la rama de software: diseñamos y desarrollamos webs, aplicaciones, integraciones y herramientas a medida \
+                     para negocios que quieren algo que funcione bien y dure. Bristle nace aquí, como una herramienta útil \
+                     y sin letra pequeña.",
+                )
+                .color(SUAVE),
+            ).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(boton_principal("Visitar página web", ACENTO, Color32::BLACK).min_size(egui::vec2(170.0, 36.0))).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://chortas.com"));
+                }
+                ui.add_space(6.0);
+                ui.hyperlink_to(RichText::new("chortas.com").color(SUAVE), "https://chortas.com");
+            });
         });
         ui.add_space(10.0);
         ui.label(RichText::new("Licencia MIT · © 2026 Chortas Group").size(12.0).color(SUAVE));
     });
 }
 
-/// Las tres zonas de color (normal, alto, crítico) de un ajuste, para ver cómo quedan.
-fn barra_zonas(ui: &mut egui::Ui, alto: u32, critico: u32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(520.0), 14.0), egui::Sense::hover());
+/// Las tres zonas de color (normal, alto, crítico) de un ajuste. Los dos puntos se arrastran.
+fn barra_zonas(ui: &mut egui::Ui, alto: &mut u32, critico: &mut u32, minimo: u32) {
+    let ancho = ui.available_width().min(520.0);
+    let (area, _) = ui.allocate_exact_size(egui::vec2(ancho, 26.0), egui::Sense::hover());
+    let rect = egui::Rect::from_center_size(area.center(), egui::vec2(ancho - 16.0, 14.0));
     let x = |p: u32| rect.min.x + rect.width() * p as f32 / 100.0;
-    let p = ui.painter();
-    p.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(x(alto) - 1.0, rect.max.y)), egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, ACENTO);
-    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x(alto), rect.min.y), egui::pos2(x(critico) - 1.0, rect.max.y)), 0.0, AMBAR);
-    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x(critico), rect.min.y), rect.max), egui::CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 }, ROJO);
+    let pintar = |ui: &egui::Ui, alto: u32, critico: u32| {
+        let p = ui.painter();
+        p.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(x(alto) - 1.0, rect.max.y)), egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, ACENTO);
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x(alto), rect.min.y), egui::pos2(x(critico) - 1.0, rect.max.y)), 0.0, AMBAR);
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x(critico), rect.min.y), rect.max), egui::CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 }, ROJO);
+    };
+    pintar(ui, *alto, *critico);
+    for (nombre, es_alto) in [("alto", true), ("critico", false)] {
+        let valor = if es_alto { *alto } else { *critico };
+        let zona = egui::Rect::from_center_size(egui::pos2(x(valor), rect.center().y), egui::vec2(18.0, 26.0));
+        let r = ui.interact(zona, ui.scope_id().with(("zona", nombre)), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if r.dragged()
+            && let Some(p) = r.interact_pointer_pos()
+        {
+            let nuevo = (((p.x - rect.min.x) / rect.width()) * 100.0).round().clamp(0.0, 100.0) as u32;
+            if es_alto {
+                *alto = nuevo.clamp(minimo, (*critico).saturating_sub(1).max(minimo));
+            } else {
+                *critico = nuevo.clamp(*alto + 1, 99);
+            }
+        }
+        let activo = r.dragged() || r.hovered();
+        let c = egui::pos2(x(if es_alto { *alto } else { *critico }), rect.center().y);
+        ui.painter().circle_filled(c, if activo { 9.0 } else { 8.0 }, Color32::WHITE);
+        ui.painter().circle_stroke(c, if activo { 9.0 } else { 8.0 }, egui::Stroke::new(2.0, FONDO));
+    }
     ui.label(RichText::new(format!("0 %  ·  amarillo desde el {alto} %  ·  rojo desde el {critico} %  ·  100 %")).size(11.0).color(SUAVE));
 }
 

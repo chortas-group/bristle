@@ -1,5 +1,5 @@
 //! Acciones que necesitan permisos de administrador (solo Windows por ahora) y cómo pedirlos.
-//! Sweepr no se eleva por su cuenta: el usuario pulsa el botón, Windows le enseña su ventana de
+//! Bristle no se eleva por su cuenta: el usuario pulsa el botón, Windows le enseña su ventana de
 //! «¿Permitir que esta aplicación haga cambios?» y solo si acepta se abre una copia con permisos.
 
 use std::process::Child;
@@ -87,7 +87,7 @@ pub fn es_admin() -> bool {
 }
 
 /// Pide permisos: Windows enseña su ventana de confirmación y, si se acepta, abre otra copia de
-/// Sweepr con permisos de administrador. El proceso devuelto termina con éxito si se aceptó.
+/// Bristle con permisos de administrador. El proceso devuelto termina con éxito si se aceptó.
 pub fn pedir_permisos() -> Result<Child, String> {
     #[cfg(windows)]
     {

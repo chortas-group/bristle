@@ -114,7 +114,7 @@ pub struct Consejo {
     pub titulo: String,
     pub detalle: String,
     pub bytes: u64,
-    /// Si Sweepr puede hacerlo por ti con permisos de administrador.
+    /// Si Bristle puede hacerlo por ti con permisos de administrador.
     pub accion: Option<crate::admin::Accion>,
 }
 

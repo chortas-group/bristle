@@ -1,6 +1,6 @@
-# Al subir una etiqueta v* (ej. v0.2.0) compila Sweepr para Windows, macOS y Linux
+# Al subir una etiqueta v* (ej. v0.2.0) compila Bristle para Windows, macOS y Linux
 # y publica los ejecutables en una Release, cada uno con su huella .sha256.
-# Sweepr usa estos archivos para actualizarse solo: no cambies sus nombres.
+# Bristle usa estos archivos para actualizarse solo: no cambies sus nombres.
 name: release
 
 on:
@@ -16,10 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: sweepr.exe, asset: sweepr-x86_64-pc-windows-msvc.exe }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, bin: sweepr, asset: sweepr-x86_64-unknown-linux-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin, bin: sweepr, asset: sweepr-aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin, bin: sweepr, asset: sweepr-x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: bristle.exe, asset: bristle-x86_64-pc-windows-msvc.exe }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, bin: bristle, asset: bristle-x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin, bin: bristle, asset: bristle-aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin, bin: bristle, asset: bristle-x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

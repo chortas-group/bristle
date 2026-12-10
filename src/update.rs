@@ -16,19 +16,19 @@ use sha2::{Digest, Sha256};
 
 use crate::util::sin_ventana;
 
-pub const REPO: &str = "chortas-group/sweepr";
+pub const REPO: &str = "chortas-group/bristle";
 const VERSION_ACTUAL: &str = env!("CARGO_PKG_VERSION");
 
 /// Nombre del archivo de la Release que corresponde a este sistema.
 fn nombre_del_archivo() -> Option<&'static str> {
     if cfg!(all(windows, target_arch = "x86_64")) {
-        Some("sweepr-x86_64-pc-windows-msvc.exe")
+        Some("bristle-x86_64-pc-windows-msvc.exe")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("sweepr-x86_64-unknown-linux-gnu")
+        Some("bristle-x86_64-unknown-linux-gnu")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("sweepr-aarch64-apple-darwin")
+        Some("bristle-aarch64-apple-darwin")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("sweepr-x86_64-apple-darwin")
+        Some("bristle-x86_64-apple-darwin")
     } else {
         None
     }
@@ -69,7 +69,7 @@ impl Actualizador {
 
     /// Pregunta a GitHub cuál es la última versión (en segundo plano).
     pub fn buscar(&self) {
-        if std::env::var_os("SWEEPR_NO_UPDATE").is_some() || matches!(self.estado(), Estado::Buscando | Estado::Descargando { .. }) {
+        if std::env::var_os("BRISTLE_NO_UPDATE").is_some() || matches!(self.estado(), Estado::Buscando | Estado::Descargando { .. }) {
             return;
         }
         self.poner(Estado::Buscando);
@@ -115,10 +115,10 @@ impl Actualizador {
     }
 }
 
-const AGENTE: &str = concat!("sweepr/", env!("CARGO_PKG_VERSION"));
+const AGENTE: &str = concat!("bristle/", env!("CARGO_PKG_VERSION"));
 
 /// Descarga `url` a `destino` con `curl` (viene con Windows 10+, macOS y Linux), que usa los
-/// certificados del sistema: así Sweepr no necesita ninguna librería de cifrado propia y
+/// certificados del sistema: así Bristle no necesita ninguna librería de cifrado propia y
 /// sigue siendo 100 % Rust. Devuelve el código HTTP.
 fn curl(url: &str, destino: &Path, segundos: u64, api: bool) -> Result<u16, String> {
     let mut cmd = Command::new("curl");
@@ -140,7 +140,7 @@ fn curl(url: &str, destino: &Path, segundos: u64, api: bool) -> Result<u16, Stri
 
 fn consultar() -> Result<Estado, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let temporal = std::env::temp_dir().join(format!("sweepr-release-{}.json", std::process::id()));
+    let temporal = std::env::temp_dir().join(format!("bristle-release-{}.json", std::process::id()));
     let codigo = curl(&url, &temporal, 20, true);
     let texto = fs::read_to_string(&temporal).unwrap_or_default();
     let _ = fs::remove_file(&temporal);
@@ -175,7 +175,7 @@ fn bajar(version: &str, url: &str, url_sha: Option<&str>) -> Result<PathBuf, Str
 
     let esperada = match url_sha {
         Some(u) => {
-            let f = carpeta.join(format!("sweepr-update-{version}.sha256"));
+            let f = carpeta.join(format!("bristle-update-{version}.sha256"));
             let codigo = curl(u, &f, 30, false);
             let texto = fs::read_to_string(&f).unwrap_or_default();
             let _ = fs::remove_file(&f);
@@ -187,7 +187,7 @@ fn bajar(version: &str, url: &str, url_sha: Option<&str>) -> Result<PathBuf, Str
         None => None,
     };
 
-    let destino = carpeta.join(format!("sweepr-update-{version}{}", if cfg!(windows) { ".exe" } else { "" }));
+    let destino = carpeta.join(format!("bristle-update-{version}{}", if cfg!(windows) { ".exe" } else { "" }));
     let codigo = curl(url, &destino, 600, false)?;
     if codigo != 200 {
         let _ = fs::remove_file(&destino);
