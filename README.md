@@ -25,8 +25,18 @@ Con `SWEEPR_NO_UPDATE=1` no comprueba actualizaciones. Las actualizaciones usan 
 
 ## Instalar
 
-Descarga el ejecutable de tu sistema desde *Releases*, o con Rust: `cargo install --path .`
+1. Descarga el ejecutable de tu sistema desde *Releases* (o `cargo install --path .`).
+2. Ábrelo y pulsa **Instalar** (o ejecuta `sweepr install`). No necesita permisos de administrador.
 
+Queda instalado para tu usuario y se abre buscando su nombre:
+
+| Sistema | Dónde queda | Cómo se abre |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\Programs\Sweepr` | Menú Inicio; sale en Configuración > Aplicaciones |
+| macOS | `~/Applications/Sweepr.app` | Spotlight o Launchpad |
+| Linux | `~/.local/bin/sweepr` + entrada `.desktop` | El lanzador de aplicaciones |
+
+Se desinstala desde Ajustes, con `sweepr uninstall` o, en Windows, desde Configuración > Aplicaciones.
 ## Publicar una versión
 
 1. Sube la versión en `Cargo.toml` (por ejemplo `0.2.0`) y haz commit.

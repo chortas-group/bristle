@@ -1,6 +1,6 @@
 [package]
 name = "sweepr"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Escanea el equipo y propone qué borrar para liberar espacio; enseña qué programas gastan más RAM (Windows, macOS y Linux)"
 license = "MIT"

@@ -2,7 +2,8 @@
 //! El trabajo pesado (escanear, borrar, cerrar programas) va en hilos aparte para que la
 //! ventana no se congele.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +16,7 @@ use crate::admin::{self, Accion};
 use crate::ajustes::Ajustes;
 use crate::borrar;
 use crate::escaneo::{self, Disco, Progreso};
+use crate::instalar;
 use crate::logo;
 use crate::ram::{Grupo, Memoria, Ram};
 use crate::reglas::{self, Cat, Informe, Propuesta, ResumenDisco, Riesgo};
@@ -127,6 +129,13 @@ struct App {
     grupos: Vec<FilaRam>,
     ajustes: Ajustes,
     ajustes_previos: Ajustes,
+    // Instalación en el equipo
+    instalado: bool,
+    copia_instalada: bool,
+    instalacion: Option<JoinHandle<Result<String, String>>>,
+    res_instalacion: Option<Result<String, String>>,
+    confirmar_desinstalar: bool,
+    contenido: Contenido,
     logo_chortas: egui::TextureHandle,
     ultima_ram: Instant,
     filtro: String,
@@ -164,6 +173,12 @@ impl App {
             ram: None,
             memoria: None,
             grupos: Vec::new(),
+            instalado: instalar::esta_instalado(),
+            copia_instalada: instalar::destino().is_some_and(|d| d.is_file()),
+            instalacion: None,
+            res_instalacion: None,
+            confirmar_desinstalar: false,
+            contenido: Contenido::default(),
             ajustes: ajustes.clone(),
             ajustes_previos: ajustes,
             logo_chortas: textura_chortas(&ctx),
@@ -190,6 +205,7 @@ impl App {
             || self.cierre.is_some()
             || self.elevando.is_some()
             || self.ejecutando_admin.is_some()
+            || self.instalacion.is_some()
     }
 
     // ───────────────────────────── hilos ─────────────────────────────
@@ -255,6 +271,15 @@ impl App {
 
     /// Sigue la petición de permisos y la acción de administrador que esté en marcha.
     fn revisar_admin(&mut self, ctx: &egui::Context) {
+        if self.instalacion.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(hilo) = self.instalacion.take()
+        {
+            let r = hilo.join().unwrap_or_else(|_| Err("La instalación ha fallado".into()));
+            if r.is_ok() {
+                self.copia_instalada = true;
+            }
+            self.res_instalacion = Some(r);
+        }
         if let Some(hijo) = &mut self.elevando
             && let Ok(Some(estado)) = hijo.try_wait()
         {
@@ -361,7 +386,8 @@ impl App {
     // ───────────────────────────── vistas ─────────────────────────────
 
     fn cabecera(&mut self, ui: &mut egui::Ui) {
-        let hay_novedades = self.ajustes.novedades_vistas != VERSION;
+        let hay_novedades = self.ajustes.novedades_vistas != VERSION
+            || matches!(self.act.estado(), Estado::Disponible { .. } | Estado::Lista { .. });
         ui.horizontal(|ui| {
             ui.set_min_height(44.0);
             dibujar_logo(ui, 36.0);
@@ -369,7 +395,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("Sweepr").size(20.0).strong());
-                ui.label(RichText::new("Libera espacio y memoria").size(11.0).color(SUAVE));
+                ui.label(RichText::new(format!("v{VERSION}")).size(11.0).color(SUAVE));
             });
             ui.add_space(24.0);
             let disco = boton_pestana(ui, self.pestana == Pestana::Disco, "Disco");
@@ -383,8 +409,6 @@ impl App {
             }
             // Lo secundario, a la derecha y más discreto.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.ui_actualizacion(ui);
-                ui.add_space(6.0);
                 if boton_secundario(ui, self.pestana == Pestana::Acerca, "Acerca de", false) {
                     self.pestana = Pestana::Acerca;
                 }
@@ -398,59 +422,51 @@ impl App {
         });
     }
 
-    /// Estado de las actualizaciones, en pequeño: la versión con un puntito, y solo se
-    /// destaca cuando hay algo que hacer.
+    /// Estado de las actualizaciones (vive en la pestaña Novedades).
     fn ui_actualizacion(&mut self, ui: &mut egui::Ui) {
-        let discreto = |texto: String, color: Color32| {
-            egui::Button::new(RichText::new(texto).size(12.0).color(color)).fill(Color32::TRANSPARENT).corner_radius(8.0)
-        };
-        let destacado = |texto: &str| {
-            egui::Button::new(RichText::new(texto).strong().color(Color32::BLACK)).fill(ACENTO).corner_radius(8.0)
-        };
+        let destacado = |texto: &str| egui::Button::new(RichText::new(texto).strong().color(Color32::BLACK)).fill(ACENTO).corner_radius(8.0);
         if let Some(e) = self.error_act.clone() {
-            if ui.add(discreto("Cerrar aviso".into(), SUAVE)).clicked() {
+            if ui.button("Cerrar aviso").clicked() {
                 self.error_act = None;
             }
-            ui.label(RichText::new(e).size(12.0).color(ROJO));
+            ui.label(RichText::new(e).color(ROJO));
             return;
         }
+        // Se añade de derecha a izquierda: primero el botón, luego su texto.
         match self.act.estado() {
             Estado::Inactivo | Estado::AlDia => {
-                let al_dia = matches!(self.act.estado(), Estado::AlDia);
-                let r = ui.add(discreto(format!("v{VERSION}"), SUAVE)).on_hover_text(if al_dia {
-                    "Estás al día. Clic para buscar actualizaciones."
-                } else {
-                    "Clic para buscar actualizaciones."
-                });
-                punto(ui, if al_dia { ACENTO } else { SUAVE });
-                if r.clicked() {
+                if ui.button("Buscar actualizaciones").clicked() {
                     self.act.buscar();
+                }
+                if matches!(self.act.estado(), Estado::AlDia) {
+                    ui.label(RichText::new("Estás al día").color(ACENTO));
                 }
             }
             Estado::Buscando => {
-                ui.label(RichText::new("Buscando…").size(12.0).color(SUAVE));
-                ui.add(egui::Spinner::new().size(13.0));
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(RichText::new("Buscando actualizaciones…").color(SUAVE));
             }
             Estado::Disponible { version, .. } => {
                 if ui.add(destacado(&format!("Descargar v{version}"))).clicked() {
                     self.act.descargar();
                 }
+                ui.label(RichText::new("Hay una versión nueva").color(AMBAR).strong());
             }
             Estado::Descargando { version } => {
-                ui.label(RichText::new(format!("Descargando v{version}…")).size(12.0).color(SUAVE));
-                ui.add(egui::Spinner::new().size(13.0));
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(RichText::new(format!("Descargando v{version}…")).color(SUAVE));
             }
             Estado::Lista { version, .. } => {
-                let r = ui.add(destacado("Reiniciar y actualizar")).on_hover_text(format!("v{version} descargada: se instala también al cerrar"));
-                if r.clicked() {
+                if ui.add(destacado("Reiniciar y actualizar")).clicked() {
                     self.reiniciar(ui.ctx());
                 }
+                ui.label(RichText::new(format!("v{version} descargada: se instala también al cerrar")).color(SUAVE));
             }
             Estado::Error(m) => {
-                let r = ui.add(discreto("Sin conexión · reintentar".into(), ROJO)).on_hover_text(m);
-                if r.clicked() {
+                if ui.button("Reintentar").clicked() {
                     self.act.buscar();
                 }
+                ui.label(RichText::new("No se pudo comprobar").color(ROJO)).on_hover_text(m);
             }
         }
     }
@@ -475,6 +491,10 @@ impl App {
 
     fn vista_inicio(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
+        if !self.instalado {
+            tarjeta(ui, |ui| self.ui_instalacion(ui));
+            ui.add_space(10.0);
+        }
         ui.label(RichText::new("Recupera espacio en tu equipo").size(28.0).strong());
         ui.label(
             RichText::new(
@@ -590,7 +610,7 @@ impl App {
                         .color(SUAVE),
                 );
                 ui.add_space(4.0);
-                vista_grupos(ui, &mut informe.propuestas, &mut self.abiertos);
+                vista_grupos(ui, &mut informe.propuestas, &mut self.abiertos, &mut self.contenido);
             }
             if !informe.consejos.is_empty() {
                 ui.add_space(14.0);
@@ -814,10 +834,77 @@ impl App {
             });
         }
     }
+    fn vista_novedades(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(34.0);
+            ui.label(RichText::new("Novedades").size(24.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.ui_actualizacion(ui));
+        });
+        ui.label(RichText::new("Lo que ha ido cambiando, de la primera versión a la actual.").color(SUAVE));
+        ui.add_space(8.0);
+        lista_novedades(ui);
+    }
+
+    /// Instalar en el equipo (o desinstalar), para abrirlo buscando su nombre en el menú.
+    fn ui_instalacion(&mut self, ui: &mut egui::Ui) {
+        if self.instalado {
+            ui.label(RichText::new("Instalado en este equipo: ábrelo buscando su nombre en el menú de aplicaciones.").color(ACENTO));
+            if ui.button("Desinstalar").clicked() {
+                self.confirmar_desinstalar = true;
+            }
+        } else {
+            ui.label(RichText::new("Instálalo en este equipo").size(16.0).strong());
+            ui.label(
+                RichText::new("Aparecerá en el menú Inicio, Aplicaciones o lanzador y se abrirá buscando su nombre. No necesita permisos de administrador.")
+                    .color(SUAVE),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if self.instalacion.is_some() {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label("Instalando…");
+                } else if ui.add(boton_principal("Instalar", ACENTO, Color32::BLACK).min_size(egui::vec2(140.0, 34.0))).clicked() {
+                    self.res_instalacion = None;
+                    self.instalacion = Some(thread::spawn(instalar::instalar));
+                }
+                if self.copia_instalada
+                    && self.instalacion.is_none()
+                    && ui.button("Abrir la copia ya instalada").clicked()
+                {
+                    match instalar::abrir_instalada() {
+                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.res_instalacion = Some(Err(e)),
+                    }
+                }
+            });
+        }
+        match self.res_instalacion.clone() {
+            Some(Ok(m)) => {
+                ui.colored_label(ACENTO, m);
+                if !self.instalado && ui.button("Cambiarme a la versión instalada").clicked() {
+                    match instalar::abrir_instalada() {
+                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.res_instalacion = Some(Err(e)),
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(ROJO, e);
+            }
+            None => {}
+        }
+    }
+
     fn vista_ajustes(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(RichText::new("Ajustes").size(24.0).strong());
         ui.label(RichText::new("Se guardan solos.").color(SUAVE));
+        ui.add_space(8.0);
+        tarjeta(ui, |ui| {
+            ui.label(RichText::new("Instalación").size(17.0).strong());
+            self.ui_instalacion(ui);
+        });
         ui.add_space(8.0);
         let a = &mut self.ajustes;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
@@ -886,6 +973,33 @@ impl App {
     }
 
     fn modales(&mut self, ctx: &egui::Context) {
+        if self.confirmar_desinstalar {
+            let respuesta = egui::Modal::new(egui::Id::unique("desinstalar")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading("¿Desinstalar?");
+                ui.label("Se quitará del menú de aplicaciones y se borrará la copia instalada. Tus ajustes se conservan.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        self.confirmar_desinstalar = false;
+                    }
+                    if ui.add(boton_principal("Desinstalar", ROJO, Color32::WHITE)).clicked() {
+                        self.confirmar_desinstalar = false;
+                        match instalar::desinstalar() {
+                            Ok(_) if self.instalado => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Ok(_) => {
+                                self.copia_instalada = false;
+                                self.res_instalacion = None;
+                            }
+                            Err(e) => self.res_instalacion = Some(Err(e)),
+                        }
+                    }
+                });
+            });
+            if respuesta.should_close() {
+                self.confirmar_desinstalar = false;
+            }
+        }
         if let Some((accion, etapa)) = self.confirmar_admin {
             let respuesta = egui::Modal::new(egui::Id::unique("confirmar_admin")).show(ctx, |ui| {
                 ui.set_width(470.0);
@@ -953,10 +1067,27 @@ impl App {
                 let e: Vec<&Propuesta> = i.propuestas.iter().filter(|p| p.marcada && p.hecho.is_none()).collect();
                 (e.len(), e.iter().map(|p| p.bytes).sum::<u64>(), e.iter().filter(|p| p.riesgo == Riesgo::Revisar).count())
             });
+            let avisos: Vec<String> = self.informe.as_ref().map_or_else(Vec::new, |i| {
+                i.propuestas
+                    .iter()
+                    .filter(|p| p.marcada && p.hecho.is_none() && p.con_aviso())
+                    .map(|p| format!("{} ({})", p.titulo, tamano(p.bytes)))
+                    .collect()
+            });
             let respuesta = egui::Modal::new(egui::Id::unique("confirmar_borrado")).show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.heading(format!("¿Borrar {n} elemento(s), {}?", tamano(bytes)));
                 ui.label("No se puede deshacer.");
+                if !avisos.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(AMBAR, "Incluye ajustes y datos de programas (revisa que sea lo que quieres):");
+                    for a in avisos.iter().take(6) {
+                        ui.label(RichText::new(format!("•  {a}")).size(12.0).color(SUAVE));
+                    }
+                    if avisos.len() > 6 {
+                        ui.label(RichText::new(format!("…y {} más", avisos.len() - 6)).size(12.0).color(SUAVE));
+                    }
+                }
                 if revisar > 0 {
                     ui.colored_label(AMBAR, format!("{revisar} de ellos son de «Revisa antes de borrar»."));
                 }
@@ -1072,7 +1203,7 @@ impl eframe::App for App {
                 egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| self.vista_ram(ui));
             }
             Pestana::Novedades => {
-                egui::CentralPanel::default().frame(cuerpo).show(ui, vista_novedades);
+                egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| self.vista_novedades(ui));
             }
             Pestana::Acerca => {
                 let logo = self.logo_chortas.clone();
@@ -1400,7 +1531,7 @@ fn explicacion(grupo: &str) -> &'static str {
 }
 
 /// Las propuestas agrupadas: cada grupo se puede marcar entero, desplegar y elegir elemento a elemento.
-fn vista_grupos(ui: &mut egui::Ui, props: &mut [Propuesta], abiertos: &mut HashSet<&'static str>) {
+fn vista_grupos(ui: &mut egui::Ui, props: &mut [Propuesta], abiertos: &mut HashSet<&'static str>, cont: &mut Contenido) {
     let mut grupos: Vec<(&'static str, Vec<usize>, u64)> = Vec::new();
     for (i, p) in props.iter().enumerate() {
         let g = p.grupo();
@@ -1470,7 +1601,7 @@ fn vista_grupos(ui: &mut egui::Ui, props: &mut [Propuesta], abiertos: &mut HashS
             if abierto {
                 ui.add_space(8.0);
                 for &i in &idx {
-                    fila_hija(ui, &mut props[i]);
+                    fila_hija(ui, &mut props[i], cont);
                 }
             }
         });
@@ -1485,7 +1616,7 @@ fn vista_grupos(ui: &mut egui::Ui, props: &mut [Propuesta], abiertos: &mut HashS
     }
 }
 
-fn fila_hija(ui: &mut egui::Ui, p: &mut Propuesta) {
+fn fila_hija(ui: &mut egui::Ui, p: &mut Propuesta, cont: &mut Contenido) {
     let hecha = p.hecho.is_some();
     egui::Frame::new()
         .fill(if p.marcada { Color32::from_rgb(25, 72, 65) } else { FONDO })
@@ -1501,6 +1632,9 @@ fn fila_hija(ui: &mut egui::Ui, p: &mut Propuesta) {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(tamano(p.bytes)).size(15.0).strong().color(ACENTO));
+                        if p.con_aviso() {
+                            insignia_aviso(ui, "Contiene ajustes o datos de programas. Mira qué hay dentro (botón «Ver contenido») antes de borrarlo.");
+                        }
                         ui.label(RichText::new(&p.titulo).strong());
                         if p.riesgo == Riesgo::Revisar {
                             pastilla(ui, "REVISAR", AMBAR);
@@ -1513,6 +1647,19 @@ fn fila_hija(ui: &mut egui::Ui, p: &mut Propuesta) {
                             abrir_en_explorador(p.ruta());
                         }
                     });
+                    if p.riesgo == Riesgo::Revisar && !hecha {
+                        let abierto = cont.abiertos.contains(p.ruta());
+                        if ui.small_button(if abierto { "Ocultar contenido" } else { "Ver contenido" }).clicked() {
+                            if abierto {
+                                cont.abiertos.remove(p.ruta());
+                            } else {
+                                cont.abrir(p.ruta(), ui.ctx());
+                            }
+                        }
+                        if abierto {
+                            cont.mostrar(ui, p.ruta());
+                        }
+                    }
                     if let Some((liberado, queda)) = p.hecho {
                         let texto = if queda == 0 {
                             format!("Borrado: {}", tamano(liberado))
@@ -1694,6 +1841,7 @@ fn fila_ram(ui: &mut egui::Ui, f: &mut FilaRam, mayor: u64, total_ram: u64) {
 
 struct Version {
     num: &'static str,
+    fecha: &'static str,
     titulo: &'static str,
     items: &'static [&'static str],
 }
@@ -1701,12 +1849,24 @@ struct Version {
 /// De la más nueva a la más antigua.
 const HISTORIAL: &[Version] = &[
     Version {
+        num: "0.4.0",
+        fecha: "10 dic 2026",
+        titulo: "Se instala y limpia los restos de programas",
+        items: &[
+            "Nombre nuevo, para no confundirse con otros limpiadores que ya existían.",
+            "Se puede instalar en el equipo (Windows, macOS y Linux): aparece en el menú Inicio, en Aplicaciones o en el lanzador y se abre buscando su nombre. También se desinstala desde Ajustes.",
+            "Restos de programas desinstalados: carpetas de datos y configuración que quedaron por si volvías a instalarlos. Llevan un aviso «!» y puedes ver su contenido antes de borrar; los temporales, cachés y la papelera se limpian sin tanto aviso.",
+            "La versión pasa a la izquierda, junto al nombre. Las actualizaciones viven ahora en Novedades, cuyo punto naranja avisa también cuando hay una versión nueva.",
+            "Cada versión de Novedades muestra su fecha de lanzamiento.",
+        ],
+    },
+    Version {
         num: "0.3.1",
+        fecha: "10 dic 2026",
         titulo: "Ajustes y pulido",
         items: &[
             "Nueva pestaña Ajustes: zonas de color de la RAM y del disco (normal, alto y crítico), cada cuánto se actualiza la lista de RAM, tamaño mínimo de los programas y actualizaciones.",
             "Disco y Memoria RAM pasan a ser lo principal. Novedades avisa con un punto naranja cuando hay algo nuevo, y Acerca de queda en segundo plano.",
-            "El estado de las actualizaciones ocupa mucho menos: la versión con un puntito, y solo se destaca cuando hay algo que descargar.",
             "El disco también avisa de lo lleno que está, con los umbrales que elijas.",
             "Acerca de, con el logo de Chortas y sin texto de más; Novedades con las listas alineadas.",
             "Textos y cifras centrados en vertical en el pie de la RAM y en las filas.",
@@ -1715,6 +1875,7 @@ const HISTORIAL: &[Version] = &[
     },
     Version {
         num: "0.3.0",
+        fecha: "10 dic 2026",
         titulo: "Actualizaciones, administrador y RAM por procesos",
         items: &[
             "Se actualiza solo: busca versiones nuevas al abrir, las descargas con un clic y se instalan al reiniciar o al cerrar. La descarga se verifica con SHA-256.",
@@ -1724,11 +1885,12 @@ const HISTORIAL: &[Version] = &[
             "Actualización automática opcional de la lista de RAM y filtro por nombre.",
             "Nuevas pestañas: Novedades y Acerca de.",
             "Barra del disco continua, con separadores, una ventanita al pasar el ratón e iconos por categoría.",
-            "El código vive en GitHub (chortas-group/sweepr), con compilación automática para Windows, macOS y Linux.",
+            "El código vive en GitHub, con compilación automática para Windows, macOS y Linux.",
         ],
     },
     Version {
         num: "0.2.0",
+        fecha: "10 dic 2026",
         titulo: "Interfaz nueva",
         items: &[
             "Tema oscuro con tarjetas, y un logo de píxeles: una escoba.",
@@ -1740,7 +1902,8 @@ const HISTORIAL: &[Version] = &[
     },
     Version {
         num: "0.1.0",
-        titulo: "Sweepr: escaneo completo del equipo",
+        fecha: "9 dic 2026",
+        titulo: "Escaneo completo del equipo",
         items: &[
             "Escanea los discos enteros y propone qué borrar, con el motivo de cada cosa: compilaciones, cachés, restos de programas desinstalados, versiones antiguas, emuladores y archivos grandes olvidados.",
             "Se puede usar en una ventana o en la terminal (scan, ram y --dry-run).",
@@ -1749,8 +1912,18 @@ const HISTORIAL: &[Version] = &[
             "Antes de borrar siempre enseña lo que va a borrar y pide confirmación; no sigue enlaces simbólicos y avisa si algo se ha usado hace menos de una hora.",
         ],
     },
+    Version {
+        num: "0.0.1",
+        fecha: "9 dic 2026",
+        titulo: "La primera versión, solo terminal",
+        items: &[
+            "Solo terminal, y solo tu carpeta personal.",
+            "Buscaba cachés conocidas y las carpetas target/ y node_modules/, enseñaba una lista numerada y pedía confirmación antes de borrar.",
+            "No seguía enlaces simbólicos y avisaba si una carpeta se había usado hacía menos de una hora.",
+            "Probada con trampas: enlaces, archivos abiertos y de solo lectura.",
+        ],
+    },
 ];
-
 /// Una viñeta alineada con la primera línea del texto.
 fn vineta(ui: &mut egui::Ui, texto: &str) {
     ui.horizontal_top(|ui| {
@@ -1760,11 +1933,7 @@ fn vineta(ui: &mut egui::Ui, texto: &str) {
     });
 }
 
-fn vista_novedades(ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.label(RichText::new("Novedades").size(24.0).strong());
-    ui.label(RichText::new("Lo que ha ido cambiando, de la primera versión a la actual.").color(SUAVE));
-    ui.add_space(8.0);
+fn lista_novedades(ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         for v in HISTORIAL {
             tarjeta(ui, |ui| {
@@ -1772,6 +1941,7 @@ fn vista_novedades(ui: &mut egui::Ui) {
                     ui.set_min_height(26.0);
                     ui.label(RichText::new(format!("v{}", v.num)).size(20.0).strong().color(ACENTO));
                     ui.label(RichText::new(v.titulo).size(16.0).strong());
+                    ui.label(RichText::new(v.fecha).size(12.0).color(SUAVE));
                     if v.num == VERSION {
                         pastilla(ui, "ACTUAL", ACENTO);
                     }
@@ -1799,13 +1969,13 @@ fn vista_acerca(ui: &mut egui::Ui, logo: &egui::TextureHandle) {
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add(egui::Image::from_texture(logo).fit_to_exact_size(egui::vec2(96.0, 96.0)));
+            ui.add(egui::Image::from_texture(logo).fit_to_exact_size(egui::vec2(72.0, 72.0)));
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.label(RichText::new("Sweepr").size(30.0).strong());
-                ui.label(RichText::new(format!("Versión {VERSION} · hecho en Rust")).color(SUAVE));
+                ui.label(RichText::new(format!("Versión {VERSION}")).color(SUAVE));
                 ui.label("Un proyecto de Chortas Digital.");
             });
         });
@@ -1848,4 +2018,82 @@ fn boton_secundario(ui: &mut egui::Ui, activa: bool, texto: &str, aviso: bool) -
         ui.painter().circle_filled(egui::pos2(c.x - 3.0, c.y + 6.0), 4.5, Color32::from_rgb(249, 115, 22));
     }
     r.clicked()
+}
+// ───────────────────────────── Ver qué hay dentro ─────────────────────────────
+
+type Entrada = (String, u64, bool);
+
+/// Lo que hay dentro de una carpeta propuesta, para que el usuario lo revise antes de borrar.
+/// Se calcula en segundo plano porque medir carpetas grandes tarda.
+#[derive(Default)]
+struct Contenido {
+    datos: Arc<Mutex<HashMap<PathBuf, Vec<Entrada>>>>,
+    abiertos: HashSet<PathBuf>,
+}
+
+impl Contenido {
+    fn abrir(&mut self, ruta: &Path, ctx: &egui::Context) {
+        self.abiertos.insert(ruta.to_path_buf());
+        if self.datos.lock().is_ok_and(|d| d.contains_key(ruta)) {
+            return;
+        }
+        let (datos, ruta, ctx) = (Arc::clone(&self.datos), ruta.to_path_buf(), ctx.clone());
+        thread::spawn(move || {
+            let lista = listar(&ruta);
+            if let Ok(mut d) = datos.lock() {
+                d.insert(ruta, lista);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn mostrar(&self, ui: &mut egui::Ui, ruta: &Path) {
+        let lista = self.datos.lock().ok().and_then(|d| d.get(ruta).cloned());
+        egui::Frame::new().fill(FONDO).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let Some(lista) = lista else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.label(RichText::new("Calculando…").size(12.0).color(SUAVE));
+                });
+                return;
+            };
+            if lista.is_empty() {
+                ui.label(RichText::new("Está vacío o no se puede leer.").size(12.0).color(SUAVE));
+            }
+            for (nombre, bytes, carpeta) in &lista {
+                ui.horizontal(|ui| {
+                    ui.add_sized([80.0, 16.0], egui::Label::new(RichText::new(tamano(*bytes)).size(12.0).strong().color(ACENTO)));
+                    ui.add(egui::Label::new(RichText::new(if *carpeta { format!("{nombre}/") } else { nombre.clone() }).size(12.0)).truncate());
+                });
+            }
+            if lista.len() >= 40 {
+                ui.label(RichText::new("…y más (se enseñan los 40 más grandes)").size(11.0).color(SUAVE));
+            }
+        });
+    }
+}
+
+fn listar(ruta: &Path) -> Vec<Entrada> {
+    let mut v: Vec<Entrada> = Vec::new();
+    if let Ok(entradas) = std::fs::read_dir(ruta) {
+        for e in entradas.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_symlink() {
+                continue;
+            }
+            v.push((e.file_name().to_string_lossy().into_owned(), borrar::medir(&e.path()), t.is_dir()));
+        }
+    }
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
+    v.truncate(40);
+    v
+}
+
+/// Un «!» ámbar: algo que conviene mirar antes de borrar.
+fn insignia_aviso(ui: &mut egui::Ui, ayuda: &str) {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 9.5, AMBAR);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(14.0), Color32::BLACK);
+    resp.on_hover_text(ayuda);
 }

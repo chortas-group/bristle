@@ -6,6 +6,7 @@ mod admin;
 mod ajustes;
 mod borrar;
 mod escaneo;
+mod instalar;
 mod logo;
 mod programas;
 mod ram;
@@ -43,6 +44,8 @@ fn main() {
 
     match command.as_deref() {
         Some("scan") => terminal::disco(rest.into_iter().map(PathBuf::from).collect(), dry_run),
+        Some("install") => resultado(instalar::instalar()),
+        Some("uninstall") => resultado(instalar::desinstalar()),
         Some("ram") => terminal::ram(rest.first().map(String::as_str), dry_run),
         None | Some("gui") => {
             let tab_ram = rest.first().is_some_and(|a| a == "ram");
@@ -64,6 +67,16 @@ fn main() {
     }
 }
 
+fn resultado(r: Result<String, String>) {
+    match r {
+        Ok(m) => println!("{m}"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn help() {
     println!(
         "sweepr {VERSION} — scan the machine and propose what to delete; see what uses your RAM.
@@ -74,6 +87,8 @@ USAGE:
 COMMANDS:
     gui [ram]          Open the window (default). `gui ram` opens the RAM tab
     scan [PATH...]     Scan all disks (or only PATH...) in the terminal and ask what to delete
+    install            Install this program on your computer (Start menu / Applications / launcher)
+    uninstall          Remove the installed copy
     ram [NAME]         List the programs using the most RAM and ask which to close
                        (NAME: only programs whose name contains it)
 

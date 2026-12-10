@@ -78,6 +78,11 @@ impl Propuesta {
         &self.rutas[0]
     }
 
+    /// Contiene ajustes o datos de programas: se avisa al usuario con un «!» para que lo revise.
+    pub fn con_aviso(&self) -> bool {
+        matches!(self.grupo(), "Restos de programas desinstalados" | "Versiones antiguas de programas")
+    }
+
     /// El grupo en el que se enseña esta propuesta.
     pub fn grupo(&self) -> &'static str {
         let t = self.titulo.as_str();
@@ -550,7 +555,7 @@ fn restos(raices: &[Raiz], l: &Lugares, instalados: &Instalados, out: &mut Vec<P
         let nombre = h.nombre.to_string_lossy();
         let limpio = nombre.trim_start_matches('.');
         let minus = nombre.to_lowercase();
-        if h.bytes < MINIMO
+        if h.bytes < 5 * MB
             || dias_desde(h.reciente) < 30
             || l.es_sistema(&ruta)
             || l.es_contenedor(&ruta)
@@ -563,7 +568,7 @@ fn restos(raices: &[Raiz], l: &Lugares, instalados: &Instalados, out: &mut Vec<P
         }
         out.push(Propuesta::nueva(
             format!("Restos de «{limpio}»"),
-            format!("No encuentro ningún programa instalado con ese nombre · sin usar desde {}", hace(h.reciente)),
+            format!("Datos y configuración que quedan de un programa que ya no encuentro instalado · sin usar desde {}", hace(h.reciente)),
             ruta,
             h.bytes,
             Riesgo::Revisar,
@@ -739,7 +744,7 @@ fn ordenar(mut v: Vec<Propuesta>) -> Vec<Propuesta> {
             p.motivo.push_str(&format!(" · sin contar {} que ya propongo aparte", tamano(d)));
         }
     }
-    v.retain(|p| p.bytes >= 10 * MB);
+    v.retain(|p| p.bytes >= 5 * MB);
     v.sort_by(|a, b| (a.riesgo != Riesgo::Seguro).cmp(&(b.riesgo != Riesgo::Seguro)).then(b.bytes.cmp(&a.bytes)));
     v
 }
