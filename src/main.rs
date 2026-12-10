@@ -3,6 +3,7 @@
 //! `scan` and `ram` work in the terminal (handy on servers without a desktop).
 
 mod admin;
+mod ajustes;
 mod borrar;
 mod escaneo;
 mod logo;

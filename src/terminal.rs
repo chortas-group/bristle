@@ -181,7 +181,7 @@ pub fn ram(filtro: Option<&str>, solo_ver: bool) {
         antes.usada() * 100 / antes.total.max(1),
         tamano(antes.disponible)
     );
-    let grupos = ram.programas(filtro);
+    let grupos = ram.programas(filtro, crate::ram::MINIMO);
     if grupos.is_empty() {
         return println!("{}", if filtro.is_some() { "No hay ningún programa tuyo que se llame así." } else { "Ningún programa tuyo usa más de 50 MB." });
     }

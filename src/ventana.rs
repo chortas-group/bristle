@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke};
 use sysinfo::Pid;
 
 use crate::admin::{self, Accion};
+use crate::ajustes::Ajustes;
 use crate::borrar;
 use crate::escaneo::{self, Disco, Progreso};
 use crate::logo;
@@ -84,6 +85,7 @@ enum Pestana {
     Ram,
     Novedades,
     Acerca,
+    Ajustes,
 }
 
 #[derive(Default)]
@@ -123,7 +125,9 @@ struct App {
     ram: Option<Ram>,
     memoria: Option<Memoria>,
     grupos: Vec<FilaRam>,
-    auto_ram: bool,
+    ajustes: Ajustes,
+    ajustes_previos: Ajustes,
+    logo_chortas: egui::TextureHandle,
     ultima_ram: Instant,
     filtro: String,
     confirmar_cierre: bool,
@@ -136,6 +140,7 @@ struct App {
 
 impl App {
     fn nueva(en_ram: bool, ctx: egui::Context) -> Self {
+        let ajustes = Ajustes::cargar();
         let mut app = App {
             pestana: if en_ram { Pestana::Ram } else { Pestana::Disco },
             lugares: Lugares::detectar(),
@@ -146,7 +151,7 @@ impl App {
             borrado: None,
             resultado: None,
             abiertos: HashSet::new(),
-            act: Actualizador::nuevo(ctx),
+            act: Actualizador::nuevo(ctx.clone()),
             preguntar_reinicio: false,
             preguntado: false,
             error_act: None,
@@ -159,7 +164,9 @@ impl App {
             ram: None,
             memoria: None,
             grupos: Vec::new(),
-            auto_ram: false,
+            ajustes: ajustes.clone(),
+            ajustes_previos: ajustes,
+            logo_chortas: textura_chortas(&ctx),
             ultima_ram: Instant::now(),
             filtro: String::new(),
             confirmar_cierre: false,
@@ -168,7 +175,9 @@ impl App {
             preguntar_forzar: None,
             aviso_ram: None,
         };
-        app.act.buscar();
+        if app.ajustes.buscar_al_abrir {
+            app.act.buscar();
+        }
         if en_ram {
             app.cargar_ram();
         }
@@ -327,6 +336,7 @@ impl App {
             self.ram = Ram::nueva();
         }
         let filtro = self.filtro.trim().to_string();
+        let minimo_mb = self.ajustes.ram_minimo_mb;
         // Se conserva lo marcado (por proceso) y lo desplegado al refrescar.
         let marcados: HashSet<Pid> = self
             .grupos
@@ -337,7 +347,7 @@ impl App {
         if let Some(ram) = &mut self.ram {
             self.memoria = Some(ram.memoria());
             self.grupos = ram
-                .programas((!filtro.is_empty()).then_some(filtro.as_str()))
+                .programas((!filtro.is_empty()).then_some(filtro.as_str()), u64::from(minimo_mb) * 1024 * 1024)
                 .into_iter()
                 .map(|g| {
                     let sel = g.detalle.iter().map(|(p, _)| marcados.contains(p)).collect();
@@ -351,25 +361,19 @@ impl App {
     // ───────────────────────────── vistas ─────────────────────────────
 
     fn cabecera(&mut self, ui: &mut egui::Ui) {
+        let hay_novedades = self.ajustes.novedades_vistas != VERSION;
         ui.horizontal(|ui| {
+            ui.set_min_height(44.0);
             dibujar_logo(ui, 36.0);
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("Sweepr").size(20.0).strong());
-                ui.label(RichText::new(format!("v{VERSION}")).size(11.0).color(SUAVE));
+                ui.label(RichText::new("Libera espacio y memoria").size(11.0).color(SUAVE));
             });
             ui.add_space(24.0);
             let disco = boton_pestana(ui, self.pestana == Pestana::Disco, "Disco");
             let ram = boton_pestana(ui, self.pestana == Pestana::Ram, "Memoria RAM");
-            let novedades = boton_pestana(ui, self.pestana == Pestana::Novedades, "Novedades");
-            let acerca = boton_pestana(ui, self.pestana == Pestana::Acerca, "Acerca de");
-            if novedades {
-                self.pestana = Pestana::Novedades;
-            }
-            if acerca {
-                self.pestana = Pestana::Acerca;
-            }
             if disco {
                 self.pestana = Pestana::Disco;
             }
@@ -377,17 +381,34 @@ impl App {
                 self.pestana = Pestana::Ram;
                 self.cargar_ram();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.ui_actualizacion(ui));
+            // Lo secundario, a la derecha y más discreto.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.ui_actualizacion(ui);
+                ui.add_space(6.0);
+                if boton_secundario(ui, self.pestana == Pestana::Acerca, "Acerca de", false) {
+                    self.pestana = Pestana::Acerca;
+                }
+                if boton_secundario(ui, self.pestana == Pestana::Ajustes, "Ajustes", false) {
+                    self.pestana = Pestana::Ajustes;
+                }
+                if boton_secundario(ui, self.pestana == Pestana::Novedades, "Novedades", hay_novedades) {
+                    self.pestana = Pestana::Novedades;
+                }
+            });
         });
     }
 
-    /// A la derecha de la cabecera: el estado de las actualizaciones.
+    /// Estado de las actualizaciones, en pequeño: la versión con un puntito, y solo se
+    /// destaca cuando hay algo que hacer.
     fn ui_actualizacion(&mut self, ui: &mut egui::Ui) {
-        let pequeno = |texto: &str, fondo: Color32, letra: Color32| {
-            egui::Button::new(RichText::new(texto).strong().color(letra)).fill(fondo).corner_radius(8.0)
+        let discreto = |texto: String, color: Color32| {
+            egui::Button::new(RichText::new(texto).size(12.0).color(color)).fill(Color32::TRANSPARENT).corner_radius(8.0)
+        };
+        let destacado = |texto: &str| {
+            egui::Button::new(RichText::new(texto).strong().color(Color32::BLACK)).fill(ACENTO).corner_radius(8.0)
         };
         if let Some(e) = self.error_act.clone() {
-            if ui.button("Cerrar aviso").clicked() {
+            if ui.add(discreto("Cerrar aviso".into(), SUAVE)).clicked() {
                 self.error_act = None;
             }
             ui.label(RichText::new(e).size(12.0).color(ROJO));
@@ -395,42 +416,44 @@ impl App {
         }
         match self.act.estado() {
             Estado::Inactivo | Estado::AlDia => {
-                if ui.button("Buscar actualizaciones").clicked() {
+                let al_dia = matches!(self.act.estado(), Estado::AlDia);
+                let r = ui.add(discreto(format!("v{VERSION}"), SUAVE)).on_hover_text(if al_dia {
+                    "Estás al día. Clic para buscar actualizaciones."
+                } else {
+                    "Clic para buscar actualizaciones."
+                });
+                punto(ui, if al_dia { ACENTO } else { SUAVE });
+                if r.clicked() {
                     self.act.buscar();
-                }
-                if matches!(self.act.estado(), Estado::AlDia) {
-                    ui.label(RichText::new("Estás al día").size(12.0).color(SUAVE));
                 }
             }
             Estado::Buscando => {
-                ui.label(RichText::new("Buscando actualizaciones…").size(12.0).color(SUAVE));
-                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(RichText::new("Buscando…").size(12.0).color(SUAVE));
+                ui.add(egui::Spinner::new().size(13.0));
             }
             Estado::Disponible { version, .. } => {
-                if ui.add(pequeno("Descargar", ACENTO, Color32::BLACK)).clicked() {
+                if ui.add(destacado(&format!("Descargar v{version}"))).clicked() {
                     self.act.descargar();
                 }
-                ui.label(RichText::new(format!("Versión {version} disponible")).color(AMBAR).strong());
             }
             Estado::Descargando { version } => {
-                ui.label(RichText::new(format!("Descargando {version}…")).size(12.0).color(SUAVE));
-                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(RichText::new(format!("Descargando v{version}…")).size(12.0).color(SUAVE));
+                ui.add(egui::Spinner::new().size(13.0));
             }
             Estado::Lista { version, .. } => {
-                if ui.add(pequeno("Reiniciar y actualizar", ACENTO, Color32::BLACK)).clicked() {
+                let r = ui.add(destacado("Reiniciar y actualizar")).on_hover_text(format!("v{version} descargada: se instala también al cerrar"));
+                if r.clicked() {
                     self.reiniciar(ui.ctx());
                 }
-                ui.label(RichText::new(format!("{version} lista: se instalará al cerrar")).size(12.0).color(SUAVE));
             }
             Estado::Error(m) => {
-                if ui.button("Reintentar").clicked() {
+                let r = ui.add(discreto("Sin conexión · reintentar".into(), ROJO)).on_hover_text(m);
+                if r.clicked() {
                     self.act.buscar();
                 }
-                ui.label(RichText::new("No se pudo comprobar").size(12.0).color(ROJO)).on_hover_text(m);
             }
         }
     }
-
     fn reiniciar(&mut self, ctx: &egui::Context) {
         match self.act.instalar_y_reiniciar() {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -464,6 +487,7 @@ impl App {
         );
         ui.add_space(18.0);
         ui.label(RichText::new("DISCOS").size(12.0).strong().color(SUAVE));
+        let (alto_d, crit_d) = (self.ajustes.disco_alto as f64, self.ajustes.disco_critico as f64);
         for (d, sel) in &mut self.discos {
             tarjeta(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -478,7 +502,7 @@ impl App {
                     let usado = d.total.saturating_sub(d.libre);
                     ui.add(
                         egui::ProgressBar::new(usado as f32 / d.total.max(1) as f32)
-                            .fill(ACENTO)
+                            .fill(color_uso(usado as f64 * 100.0 / d.total.max(1) as f64, alto_d, crit_d))
                             .desired_width(ui.available_width().max(120.0))
                             .text(format!("{} libres de {}", tamano(d.libre), tamano(d.total))),
                     );
@@ -541,7 +565,7 @@ impl App {
             ui.add_space(12.0);
 
             for d in &informe.discos {
-                tarjeta_disco(ui, d);
+                tarjeta_disco(ui, d, &self.ajustes);
                 ui.add_space(6.0);
             }
             if !informe.mas_grandes.is_empty() {
@@ -675,6 +699,7 @@ impl App {
             let elegidas: Vec<&Propuesta> = informe.propuestas.iter().filter(|p| p.marcada && p.hecho.is_none()).collect();
             let bytes: u64 = elegidas.iter().map(|p| p.bytes).sum();
             ui.horizontal(|ui| {
+                ui.set_min_height(38.0);
                 ui.label(RichText::new(tamano(bytes)).size(22.0).strong().color(ACENTO));
                 ui.label(RichText::new(format!("seleccionados en {} elemento(s)", elegidas.len())).color(SUAVE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -693,16 +718,19 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Memoria RAM").size(24.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Actualizar ahora").clicked() {
+                if ui.small_button("Actualizar").clicked() {
                     self.cargar_ram();
                 }
-                ui.checkbox(&mut self.auto_ram, "Actualizar solo cada 3 s");
+                if self.ajustes.auto_ram {
+                    ui.label(RichText::new(format!("automático cada {} s", self.ajustes.intervalo_ram)).size(12.0).color(SUAVE));
+                }
             });
         });
         if let Some(m) = &self.memoria {
             let pct = m.usada() as f64 * 100.0 / m.total.max(1) as f64;
-            let color = color_uso(pct);
-            let (estado, sube) = if pct >= 80.0 { ("CRÍTICO", true) } else if pct >= 60.0 { ("ALTO", true) } else { ("NORMAL", false) };
+            let (alto, crit) = (self.ajustes.ram_alto as f64, self.ajustes.ram_critico as f64);
+            let color = color_uso(pct, alto, crit);
+            let (estado, sube) = if pct >= crit { ("CRÍTICO", true) } else if pct >= alto { ("ALTO", true) } else { ("NORMAL", false) };
             tarjeta(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tamano(m.usada())).size(26.0).strong().color(color));
@@ -717,12 +745,12 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (texto, c, activa) in [
-                        ("Normal · menos del 60 %", ACENTO, pct < 60.0),
-                        ("Alto · 60 a 80 %", AMBAR, (60.0..80.0).contains(&pct)),
-                        ("Crítico · más del 80 %", ROJO, pct >= 80.0),
+                        (format!("Normal · menos del {alto:.0} %"), ACENTO, pct < alto),
+                        (format!("Alto · {alto:.0} a {crit:.0} %"), AMBAR, (alto..crit).contains(&pct)),
+                        (format!("Crítico · más del {crit:.0} %"), ROJO, pct >= crit),
                     ] {
                         punto(ui, c);
-                        let t = RichText::new(texto).size(12.0);
+                        let t = RichText::new(texto.as_str()).size(12.0);
                         ui.label(if activa { t.strong() } else { t.color(SUAVE) });
                         ui.add_space(10.0);
                     }
@@ -775,6 +803,7 @@ impl App {
             let n: usize = self.grupos.iter().map(|f| f.sel.iter().filter(|s| **s).count()).sum();
             let bytes: u64 = self.grupos.iter().map(FilaRam::bytes_sel).sum();
             ui.horizontal(|ui| {
+                ui.set_min_height(38.0);
                 ui.label(RichText::new(tamano(bytes)).size(22.0).strong().color(ACENTO));
                 ui.label(RichText::new(format!("en {n} proceso(s) seleccionado(s)")).color(SUAVE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -785,6 +814,77 @@ impl App {
             });
         }
     }
+    fn vista_ajustes(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Ajustes").size(24.0).strong());
+        ui.label(RichText::new("Se guardan solos.").color(SUAVE));
+        ui.add_space(8.0);
+        let a = &mut self.ajustes;
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            tarjeta(ui, |ui| {
+                ui.label(RichText::new("Memoria RAM").size(17.0).strong());
+                ui.label(RichText::new("A partir de qué porcentaje de uso cambia de color.").color(SUAVE));
+                ui.add_space(4.0);
+                egui::Grid::new("aj_ram").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                    ui.label("Alto (amarillo) desde");
+                    ui.add(egui::Slider::new(&mut a.ram_alto, 30..=95).suffix(" %"));
+                    ui.end_row();
+                    a.ram_critico = a.ram_critico.max(a.ram_alto + 1);
+                    ui.label("Crítico (rojo) desde");
+                    ui.add(egui::Slider::new(&mut a.ram_critico, (a.ram_alto + 1)..=99).suffix(" %"));
+                    ui.end_row();
+                    ui.label("Actualizar la lista sola");
+                    ui.checkbox(&mut a.auto_ram, "");
+                    ui.end_row();
+                    ui.label("Cada");
+                    ui.add_enabled(a.auto_ram, egui::Slider::new(&mut a.intervalo_ram, 1..=30).suffix(" s"));
+                    ui.end_row();
+                    ui.label("Ocultar programas de menos de");
+                    ui.add(egui::Slider::new(&mut a.ram_minimo_mb, 0..=500).suffix(" MB"));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                barra_zonas(ui, a.ram_alto, a.ram_critico);
+            });
+            ui.add_space(8.0);
+            tarjeta(ui, |ui| {
+                ui.label(RichText::new("Disco").size(17.0).strong());
+                ui.label(RichText::new("A partir de qué porcentaje de ocupación avisa de que se está llenando.").color(SUAVE));
+                ui.add_space(4.0);
+                egui::Grid::new("aj_disco").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                    ui.label("Llenándose (amarillo) desde");
+                    ui.add(egui::Slider::new(&mut a.disco_alto, 50..=95).suffix(" %"));
+                    ui.end_row();
+                    a.disco_critico = a.disco_critico.max(a.disco_alto + 1);
+                    ui.label("Casi lleno (rojo) desde");
+                    ui.add(egui::Slider::new(&mut a.disco_critico, (a.disco_alto + 1)..=99).suffix(" %"));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                barra_zonas(ui, a.disco_alto, a.disco_critico);
+            });
+            ui.add_space(8.0);
+            tarjeta(ui, |ui| {
+                ui.label(RichText::new("Actualizaciones").size(17.0).strong());
+                ui.add_space(2.0);
+                ui.checkbox(&mut a.buscar_al_abrir, "Buscar actualizaciones al abrir Sweepr");
+                if ui.button("Buscar ahora").clicked() {
+                    self.act.buscar();
+                }
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Restaurar valores por defecto").clicked() {
+                    let vistas = a.novedades_vistas.clone();
+                    *a = Ajustes { novedades_vistas: vistas, ..Ajustes::default() };
+                }
+                if let Some(r) = Ajustes::ruta() {
+                    ui.label(RichText::new(r.display().to_string()).size(11.0).color(SUAVE));
+                }
+            });
+        });
+    }
+
     fn modales(&mut self, ctx: &egui::Context) {
         if let Some((accion, etapa)) = self.confirmar_admin {
             let respuesta = egui::Modal::new(egui::Id::unique("confirmar_admin")).show(ctx, |ui| {
@@ -939,13 +1039,20 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.revisar_hilos();
+        if self.pestana == Pestana::Novedades && self.ajustes.novedades_vistas != VERSION {
+            self.ajustes.novedades_vistas = VERSION.to_string();
+        }
+        if self.ajustes != self.ajustes_previos {
+            self.ajustes.guardar();
+            self.ajustes_previos = self.ajustes.clone();
+        }
         if self.pestana == Pestana::Ram
-            && self.auto_ram
+            && self.ajustes.auto_ram
             && self.cierre.is_none()
             && !self.confirmar_cierre
             && self.preguntar_forzar.is_none()
         {
-            if self.ultima_ram.elapsed() >= Duration::from_secs(3) {
+            if self.ultima_ram.elapsed() >= Duration::from_secs(self.ajustes.intervalo_ram.max(1) as u64) {
                 self.cargar_ram();
             }
             ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -968,7 +1075,11 @@ impl eframe::App for App {
                 egui::CentralPanel::default().frame(cuerpo).show(ui, vista_novedades);
             }
             Pestana::Acerca => {
-                egui::CentralPanel::default().frame(cuerpo).show(ui, vista_acerca);
+                let logo = self.logo_chortas.clone();
+                egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| vista_acerca(ui, &logo));
+            }
+            Pestana::Ajustes => {
+                egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| self.vista_ajustes(ui));
             }
         }
         let ctx = ui.ctx().clone();
@@ -1103,14 +1214,21 @@ fn ayuda_cat(ui: &mut egui::Ui, c: Cat, d: &ResumenDisco) {
 
 /// El disco como una barra dividida en colores: sistema, apps, juegos, archivos…
 /// Al pasar el ratón por un trozo sale una ventanita con más información.
-fn tarjeta_disco(ui: &mut egui::Ui, d: &ResumenDisco) {
+fn tarjeta_disco(ui: &mut egui::Ui, d: &ResumenDisco, aj: &Ajustes) {
     tarjeta(ui, |ui| {
         let usado = d.total.saturating_sub(d.libre);
         ui.horizontal(|ui| {
             ui.label(RichText::new(d.punto.display().to_string()).size(18.0).strong());
             ui.label(RichText::new(format!("{} usados de {}", tamano(usado), tamano(d.total))).color(SUAVE));
+            let pct = usado as f64 * 100.0 / d.total.max(1) as f64;
+            let color = color_uso(pct, aj.disco_alto as f64, aj.disco_critico as f64);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{} libres", tamano(d.libre))).strong().color(ACENTO));
+                ui.label(RichText::new(format!("{} libres", tamano(d.libre))).strong().color(color));
+                if color == ROJO {
+                    pastilla(ui, "CASI LLENO", ROJO);
+                } else if color == AMBAR {
+                    pastilla(ui, "LLENÁNDOSE", AMBAR);
+                }
             });
         });
         ui.add_space(2.0);
@@ -1312,6 +1430,7 @@ fn vista_grupos(ui: &mut egui::Ui, props: &mut [Propuesta], abiertos: &mut HashS
 
         tarjeta_sel(ui, estado != Marca::No, |ui| {
             ui.horizontal(|ui| {
+                ui.set_min_height(40.0);
                 if casilla(ui, estado, !pendientes.is_empty()).clicked() {
                     let nuevo = estado != Marca::Si;
                     for &i in &pendientes {
@@ -1438,10 +1557,10 @@ impl FilaRam {
 }
 
 /// Semáforo de la memoria del sistema: verde, amarillo desde el 60 %, rojo desde el 80 %.
-fn color_uso(pct: f64) -> Color32 {
-    if pct >= 80.0 {
+fn color_uso(pct: f64, alto: f64, critico: f64) -> Color32 {
+    if pct >= critico {
         ROJO
-    } else if pct >= 60.0 {
+    } else if pct >= alto {
         AMBAR
     } else {
         ACENTO
@@ -1477,6 +1596,7 @@ fn fila_ram(ui: &mut egui::Ui, f: &mut FilaRam, mayor: u64, total_ram: u64) {
 
     tarjeta_sel(ui, marca != Marca::No, |ui| {
         let cab = ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
             casilla(ui, marca, false);
             ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(tamano(f.g.bytes)).size(16.0).strong().color(color)));
             ui.vertical(|ui| {
@@ -1570,7 +1690,7 @@ fn fila_ram(ui: &mut egui::Ui, f: &mut FilaRam, mayor: u64, total_ram: u64) {
     }
 }
 
-// ───────────────────────────── Novedades y Acerca de ─────────────────────────────
+// ───────────────────────────── Novedades, Acerca de y piezas comunes ─────────────────────────────
 
 struct Version {
     num: &'static str,
@@ -1581,13 +1701,26 @@ struct Version {
 /// De la más nueva a la más antigua.
 const HISTORIAL: &[Version] = &[
     Version {
+        num: "0.3.1",
+        titulo: "Ajustes y pulido",
+        items: &[
+            "Nueva pestaña Ajustes: zonas de color de la RAM y del disco (normal, alto y crítico), cada cuánto se actualiza la lista de RAM, tamaño mínimo de los programas y actualizaciones.",
+            "Disco y Memoria RAM pasan a ser lo principal. Novedades avisa con un punto naranja cuando hay algo nuevo, y Acerca de queda en segundo plano.",
+            "El estado de las actualizaciones ocupa mucho menos: la versión con un puntito, y solo se destaca cuando hay algo que descargar.",
+            "El disco también avisa de lo lleno que está, con los umbrales que elijas.",
+            "Acerca de, con el logo de Chortas y sin texto de más; Novedades con las listas alineadas.",
+            "Textos y cifras centrados en vertical en el pie de la RAM y en las filas.",
+            "Las dependencias se actualizan solas: Dependabot abre cada día una propuesta con las versiones nuevas.",
+        ],
+    },
+    Version {
         num: "0.3.0",
         titulo: "Actualizaciones, administrador y RAM por procesos",
         items: &[
             "Se actualiza solo: busca versiones nuevas al abrir, las descargas con un clic y se instalan al reiniciar o al cerrar. La descarga se verifica con SHA-256.",
             "Permisos de administrador en Windows, con doble confirmación, para desactivar la hibernación y limpiar los componentes de Windows.",
             "100 % Rust: sin ningún código en C. Las consultas a GitHub usan el curl del sistema.",
-            "Memoria RAM: despliega cada programa y elige qué procesos cerrar. El uso se colorea: verde, amarillo desde el 60 % y rojo desde el 80 %.",
+            "Memoria RAM: despliega cada programa y elige qué procesos cerrar. El uso se colorea: verde, amarillo y rojo.",
             "Actualización automática opcional de la lista de RAM y filtro por nombre.",
             "Nuevas pestañas: Novedades y Acerca de.",
             "Barra del disco continua, con separadores, una ventanita al pasar el ratón e iconos por categoría.",
@@ -1609,24 +1742,23 @@ const HISTORIAL: &[Version] = &[
         num: "0.1.0",
         titulo: "Sweepr: escaneo completo del equipo",
         items: &[
-            "Cambia el nombre de Barre a Sweepr.",
             "Escanea los discos enteros y propone qué borrar, con el motivo de cada cosa: compilaciones, cachés, restos de programas desinstalados, versiones antiguas, emuladores y archivos grandes olvidados.",
             "Se puede usar en una ventana o en la terminal (scan, ram y --dry-run).",
             "Desglose del disco por categorías: sistema, aplicaciones, juegos, datos de apps, desarrollo, archivos personales y máquinas virtuales.",
             "Memoria RAM: qué programas gastan más, y cerrar los que elijas.",
-        ],
-    },
-    Version {
-        num: "0.0.1",
-        titulo: "Barre: la primera versión, solo terminal",
-        items: &[
-            "Solo terminal, y solo tu carpeta personal.",
-            "Buscaba cachés conocidas y las carpetas target/ y node_modules/, enseñaba una lista numerada y pedía confirmación antes de borrar.",
-            "No seguía enlaces simbólicos y avisaba si una carpeta se había usado hacía menos de una hora.",
-            "Probada con trampas: enlaces, archivos abiertos y de solo lectura.",
+            "Antes de borrar siempre enseña lo que va a borrar y pide confirmación; no sigue enlaces simbólicos y avisa si algo se ha usado hace menos de una hora.",
         ],
     },
 ];
+
+/// Una viñeta alineada con la primera línea del texto.
+fn vineta(ui: &mut egui::Ui, texto: &str) {
+    ui.horizontal_top(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 3.0, SUAVE);
+        ui.add(egui::Label::new(texto).wrap());
+    });
+}
 
 fn vista_novedades(ui: &mut egui::Ui) {
     ui.add_space(4.0);
@@ -1637,6 +1769,7 @@ fn vista_novedades(ui: &mut egui::Ui) {
         for v in HISTORIAL {
             tarjeta(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
                     ui.label(RichText::new(format!("v{}", v.num)).size(20.0).strong().color(ACENTO));
                     ui.label(RichText::new(v.titulo).size(16.0).strong());
                     if v.num == VERSION {
@@ -1645,69 +1778,74 @@ fn vista_novedades(ui: &mut egui::Ui) {
                 });
                 ui.add_space(4.0);
                 for it in v.items {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        punto(ui, SUAVE);
-                        ui.label(*it);
-                    });
+                    vineta(ui, it);
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
     });
 }
 
-fn area(ui: &mut egui::Ui, nombre: &str, texto: &str, color: Color32) {
-    tarjeta(ui, |ui| {
-        ui.label(RichText::new(nombre).size(17.0).strong().color(color));
-        ui.label(RichText::new(texto).color(SUAVE));
+/// El logo de Chortas en blanco (monocromático), dibujado a partir de una máscara de transparencia.
+fn textura_chortas(ctx: &egui::Context) -> egui::TextureHandle {
+    const LADO: usize = 192;
+    let alfa = include_bytes!("../assets/chortas.alpha");
+    let rgba: Vec<u8> = alfa.iter().flat_map(|a| [255, 255, 255, *a]).collect();
+    let imagen = egui::ColorImage::from_rgba_unmultiplied([LADO, LADO], &rgba);
+    ctx.load_texture("chortas", imagen, egui::TextureOptions::LINEAR)
+}
+
+fn vista_acerca(ui: &mut egui::Ui, logo: &egui::TextureHandle) {
+    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::from_texture(logo).fit_to_exact_size(egui::vec2(96.0, 96.0)));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(RichText::new("Sweepr").size(30.0).strong());
+                ui.label(RichText::new(format!("Versión {VERSION} · hecho en Rust")).color(SUAVE));
+                ui.label("Un proyecto de Chortas Digital.");
+            });
+        });
+        ui.add_space(18.0);
+        tarjeta(ui, |ui| {
+            ui.label(RichText::new("¿Tienes un proyecto en mente?").size(18.0).strong());
+            ui.label(
+                RichText::new("Webs para tu negocio, herramientas a medida e integraciones. Cuéntanos qué necesitas.")
+                    .color(SUAVE),
+            );
+            ui.add_space(6.0);
+            if ui.add(boton_principal("Visitar chortas.com", ACENTO, Color32::BLACK)).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://chortas.com"));
+            }
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new("Licencia MIT · © 2026 Chortas Group").size(12.0).color(SUAVE));
     });
 }
 
-fn vista_acerca(ui: &mut egui::Ui) {
-    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            dibujar_logo(ui, 64.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("Sweepr").size(28.0).strong());
-                ui.label(RichText::new(format!("Versión {VERSION} · hecho en Rust")).color(SUAVE));
-                ui.label("Un proyecto de Chortas Digital, la división de desarrollo de software de CHORTAS Group.");
-            });
-        });
-        ui.add_space(16.0);
-        ui.label(RichText::new("Quiénes somos").size(20.0).strong());
-        ui.label(
-            RichText::new("CHORTAS Group es un grupo tecnológico con cuatro áreas. Sweepr sale de la primera: construimos las herramientas que nos hacen falta, y también las tuyas.")
-                .color(SUAVE),
-        );
-        ui.add_space(8.0);
-        ui.columns(2, |c| {
-            area(&mut c[0], "Chortas Digital", "Webs, software a medida, integraciones y consultoría técnica. Aquí nace Sweepr.", ACENTO);
-            area(&mut c[1], "Chortas Cloud", "Máquinas virtuales y alojamiento para tus proyectos.", Color32::from_rgb(59, 130, 246));
-        });
-        ui.add_space(4.0);
-        ui.columns(2, |c| {
-            area(&mut c[0], "Chortas Security", "Ciberseguridad: pruebas de intrusión, cumplimiento y consultoría.", Color32::from_rgb(249, 115, 22));
-            area(&mut c[1], "Chortas Media", "Productos para el público general.", Color32::from_rgb(168, 85, 247));
-        });
-        ui.add_space(14.0);
-        egui::Frame::new()
-            .fill(SEL_FONDO)
-            .stroke(Stroke::new(1.0, ACENTO.gamma_multiply(0.7)))
-            .corner_radius(12.0)
-            .inner_margin(18.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("¿Tienes un proyecto en mente?").size(20.0).strong());
-                ui.label("¿Una web para tu negocio, una herramienta a medida o conectar tus sistemas? Cuéntanos qué necesitas y lo hacemos realidad.");
-                ui.add_space(8.0);
-                if ui.add(boton_principal("Visitar chortas.com", ACENTO, Color32::BLACK)).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://chortas.com"));
-                }
-            });
-        ui.add_space(12.0);
-        ui.label(RichText::new("Licencia MIT · © 2026 Chortas Group").size(12.0).color(SUAVE));
-    });
+/// Las tres zonas de color (normal, alto, crítico) de un ajuste, para ver cómo quedan.
+fn barra_zonas(ui: &mut egui::Ui, alto: u32, critico: u32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(520.0), 14.0), egui::Sense::hover());
+    let x = |p: u32| rect.min.x + rect.width() * p as f32 / 100.0;
+    let p = ui.painter();
+    p.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(x(alto) - 1.0, rect.max.y)), egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, ACENTO);
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x(alto), rect.min.y), egui::pos2(x(critico) - 1.0, rect.max.y)), 0.0, AMBAR);
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x(critico), rect.min.y), rect.max), egui::CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 }, ROJO);
+    ui.label(RichText::new(format!("0 %  ·  amarillo desde el {alto} %  ·  rojo desde el {critico} %  ·  100 %")).size(11.0).color(SUAVE));
+}
+
+/// El estado de las actualizaciones usa también este botón secundario de la cabecera.
+fn boton_secundario(ui: &mut egui::Ui, activa: bool, texto: &str, aviso: bool) -> bool {
+    let boton = egui::Button::new(RichText::new(texto).size(13.0).color(if activa { TEXTO } else { SUAVE }))
+        .fill(if activa { Color32::from_rgb(33, 44, 64) } else { Color32::TRANSPARENT })
+        .corner_radius(8.0);
+    let r = ui.add(boton);
+    if aviso {
+        let c = r.rect.right_top();
+        ui.painter().circle_filled(egui::pos2(c.x - 3.0, c.y + 6.0), 4.5, Color32::from_rgb(249, 115, 22));
+    }
+    r.clicked()
 }

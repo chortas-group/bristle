@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 /// No enseñamos programas que usen menos (salvo que se busquen por nombre).
-const MINIMO: u64 = 50 * 1024 * 1024;
+pub const MINIMO: u64 = 50 * 1024 * 1024;
 const CUANTOS: usize = 20;
 
 /// Del sistema o del escritorio: nunca se ofrece cerrarlos.
@@ -65,7 +65,7 @@ impl Ram {
     }
 
     /// Tus programas agrupados por nombre (Chrome con 30 procesos sale una vez), de más a menos RAM.
-    pub fn programas(&mut self, filtro: Option<&str>) -> Vec<Grupo> {
+    pub fn programas(&mut self, filtro: Option<&str>, minimo_bytes: u64) -> Vec<Grupo> {
         self.refrescar(ProcessesToUpdate::All);
         let yo = sysinfo::get_current_pid().ok();
         let mi_usuario = yo.and_then(|p| self.sys.process(p)).and_then(|p| p.user_id()).cloned();
@@ -100,7 +100,7 @@ impl Ram {
             g.bytes += p.memory();
             g.detalle.push((*pid, p.memory()));
         }
-        let minimo = if filtro.is_some() { 0 } else { MINIMO };
+        let minimo = if filtro.is_some() { 0 } else { minimo_bytes };
         let mut v: Vec<Grupo> = grupos.into_values().filter(|g| g.bytes >= minimo).collect();
         for g in &mut v {
             g.detalle.sort_by_key(|d| Reverse(d.1));
