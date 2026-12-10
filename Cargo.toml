@@ -1,6 +1,6 @@
 [package]
 name = "sweepr"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "Escanea el equipo y propone qué borrar para liberar espacio; enseña qué programas gastan más RAM (Windows, macOS y Linux)"
 license = "MIT"
@@ -14,7 +14,7 @@ strip = true
 codegen-units = 1
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11", "links"] }
 egui_extras = { version = "0.38.0", features = ["svg"] }
 rayon = "1.12.0"
 self-replace = "1.5.1"

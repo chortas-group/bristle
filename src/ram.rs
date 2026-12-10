@@ -46,6 +46,8 @@ pub struct Grupo {
     pub nombre: String,
     pub pids: Vec<Pid>,
     pub bytes: u64,
+    /// Cada proceso del programa con su memoria, de más a menos.
+    pub detalle: Vec<(Pid, u64)>,
 }
 
 pub struct Ram {
@@ -93,12 +95,16 @@ impl Ram {
             if filtro.as_ref().is_some_and(|f| !k.contains(f.as_str())) {
                 continue;
             }
-            let g = grupos.entry(k).or_insert_with(|| Grupo { nombre: bonito(p.name()), pids: Vec::new(), bytes: 0 });
+            let g = grupos.entry(k).or_insert_with(|| Grupo { nombre: bonito(p.name()), pids: Vec::new(), bytes: 0, detalle: Vec::new() });
             g.pids.push(*pid);
             g.bytes += p.memory();
+            g.detalle.push((*pid, p.memory()));
         }
         let minimo = if filtro.is_some() { 0 } else { MINIMO };
         let mut v: Vec<Grupo> = grupos.into_values().filter(|g| g.bytes >= minimo).collect();
+        for g in &mut v {
+            g.detalle.sort_by_key(|d| Reverse(d.1));
+        }
         v.sort_by_key(|g| Reverse(g.bytes));
         v.truncate(CUANTOS);
         v

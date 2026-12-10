@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke};
 use sysinfo::Pid;
@@ -82,6 +82,8 @@ fn aplicar_tema(ctx: &egui::Context) {
 enum Pestana {
     Disco,
     Ram,
+    Novedades,
+    Acerca,
 }
 
 #[derive(Default)]
@@ -120,7 +122,9 @@ struct App {
     // RAM
     ram: Option<Ram>,
     memoria: Option<Memoria>,
-    grupos: Vec<(Grupo, bool)>,
+    grupos: Vec<FilaRam>,
+    auto_ram: bool,
+    ultima_ram: Instant,
     filtro: String,
     confirmar_cierre: bool,
     /// Disponible antes de cerrar, para enseñar cuánto se ha liberado.
@@ -155,6 +159,8 @@ impl App {
             ram: None,
             memoria: None,
             grupos: Vec::new(),
+            auto_ram: false,
+            ultima_ram: Instant::now(),
             filtro: String::new(),
             confirmar_cierre: false,
             antes_ram: 0,
@@ -221,7 +227,7 @@ impl App {
     }
 
     fn empezar_cierre(&mut self) {
-        let pids: Vec<Pid> = self.grupos.iter().filter(|(_, s)| *s).flat_map(|(g, _)| g.pids.clone()).collect();
+        let pids: Vec<Pid> = self.grupos.iter().flat_map(FilaRam::pids_sel).collect();
         self.antes_ram = self.memoria.as_ref().map_or(0, |m| m.disponible);
         self.aviso_ram = None;
         self.cierre = Some(thread::spawn(move || {
@@ -230,7 +236,6 @@ impl App {
             ram.esperar(&pids, Duration::from_secs(6))
         }));
     }
-
     fn forzar(&mut self, pids: Vec<Pid>) {
         self.cierre = Some(thread::spawn(move || {
             let Some(mut ram) = Ram::nueva() else { return Vec::new() };
@@ -322,20 +327,27 @@ impl App {
             self.ram = Ram::nueva();
         }
         let filtro = self.filtro.trim().to_string();
+        // Se conserva lo marcado (por proceso) y lo desplegado al refrescar.
+        let marcados: HashSet<Pid> = self
+            .grupos
+            .iter()
+            .flat_map(|f| f.g.detalle.iter().zip(&f.sel).filter(|(_, s)| **s).map(|((p, _), _)| *p))
+            .collect();
+        let abiertos: HashSet<String> = self.grupos.iter().filter(|f| f.abierto).map(|f| f.g.nombre.clone()).collect();
         if let Some(ram) = &mut self.ram {
             self.memoria = Some(ram.memoria());
-            let antes: Vec<String> = self.grupos.iter().filter(|(_, s)| *s).map(|(g, _)| g.nombre.clone()).collect();
             self.grupos = ram
                 .programas((!filtro.is_empty()).then_some(filtro.as_str()))
                 .into_iter()
                 .map(|g| {
-                    let sel = antes.contains(&g.nombre);
-                    (g, sel)
+                    let sel = g.detalle.iter().map(|(p, _)| marcados.contains(p)).collect();
+                    let abierto = abiertos.contains(&g.nombre);
+                    FilaRam { g, sel, abierto }
                 })
                 .collect();
         }
+        self.ultima_ram = Instant::now();
     }
-
     // ───────────────────────────── vistas ─────────────────────────────
 
     fn cabecera(&mut self, ui: &mut egui::Ui) {
@@ -350,6 +362,14 @@ impl App {
             ui.add_space(24.0);
             let disco = boton_pestana(ui, self.pestana == Pestana::Disco, "Disco");
             let ram = boton_pestana(ui, self.pestana == Pestana::Ram, "Memoria RAM");
+            let novedades = boton_pestana(ui, self.pestana == Pestana::Novedades, "Novedades");
+            let acerca = boton_pestana(ui, self.pestana == Pestana::Acerca, "Acerca de");
+            if novedades {
+                self.pestana = Pestana::Novedades;
+            }
+            if acerca {
+                self.pestana = Pestana::Acerca;
+            }
             if disco {
                 self.pestana = Pestana::Disco;
             }
@@ -602,8 +622,8 @@ impl App {
                 }
                 for c in &informe.consejos {
                     tarjeta(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(tamano(c.bytes)).size(17.0).strong().color(AMBAR));
+                        let fila = ui.horizontal(|ui| {
+                            ui.add_space(96.0);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&c.titulo).strong());
                                 ui.label(RichText::new(&c.detalle).color(SUAVE));
@@ -620,6 +640,15 @@ impl App {
                                 });
                             }
                         });
+                        // El tamaño se pinta centrado en vertical respecto a toda la fila.
+                        let r = fila.response.rect;
+                        ui.painter().text(
+                            egui::pos2(r.min.x, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            tamano(c.bytes),
+                            egui::FontId::proportional(18.0),
+                            AMBAR,
+                        );
                     });
                     ui.add_space(4.0);
                 }
@@ -661,39 +690,63 @@ impl App {
 
     fn vista_ram(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.label(RichText::new("Memoria RAM").size(24.0).strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Memoria RAM").size(24.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Actualizar ahora").clicked() {
+                    self.cargar_ram();
+                }
+                ui.checkbox(&mut self.auto_ram, "Actualizar solo cada 3 s");
+            });
+        });
         if let Some(m) = &self.memoria {
+            let pct = m.usada() as f64 * 100.0 / m.total.max(1) as f64;
+            let color = color_uso(pct);
+            let (estado, sube) = if pct >= 80.0 { ("CRÍTICO", true) } else if pct >= 60.0 { ("ALTO", true) } else { ("NORMAL", false) };
             tarjeta(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tamano(m.usada())).size(26.0).strong());
-                    ui.label(
-                        RichText::new(format!("en uso de {} · {} %", tamano(m.total), m.usada() * 100 / m.total.max(1)))
-                            .color(SUAVE),
-                    );
+                    ui.label(RichText::new(tamano(m.usada())).size(26.0).strong().color(color));
+                    ui.label(RichText::new(format!("en uso de {} · {pct:.0} %", tamano(m.total))).color(SUAVE));
+                    pastilla(ui, estado, if sube { color } else { SUAVE });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(format!("{} disponibles", tamano(m.disponible))).color(ACENTO).strong());
                     });
                 });
-                ui.add(
-                    egui::ProgressBar::new(m.usada() as f32 / m.total.max(1) as f32)
-                        .fill(ACENTO)
-                        .desired_width(ui.available_width()),
-                );
+                ui.add(egui::ProgressBar::new((pct / 100.0) as f32).fill(color).desired_width(ui.available_width()));
+                // Escala de colores
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (texto, c, activa) in [
+                        ("Normal · menos del 60 %", ACENTO, pct < 60.0),
+                        ("Alto · 60 a 80 %", AMBAR, (60.0..80.0).contains(&pct)),
+                        ("Crítico · más del 80 %", ROJO, pct >= 80.0),
+                    ] {
+                        punto(ui, c);
+                        let t = RichText::new(texto).size(12.0);
+                        ui.label(if activa { t.strong() } else { t.color(SUAVE) });
+                        ui.add_space(10.0);
+                    }
+                });
             });
         } else {
             ui.colored_label(ROJO, "No puedo leer la memoria de este sistema.");
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let buscar = ui.add(egui::TextEdit::singleline(&mut self.filtro).hint_text("Buscar programa…").desired_width(240.0));
-            if buscar.changed() || ui.button("Actualizar").clicked() {
+            ui.label(RichText::new("Filtrar programas").color(SUAVE));
+            let buscar = ui.add(egui::TextEdit::singleline(&mut self.filtro).hint_text("nombre…").desired_width(220.0));
+            if buscar.changed() {
+                self.cargar_ram();
+            }
+            if !self.filtro.is_empty() && ui.small_button("Quitar filtro").clicked() {
+                self.filtro.clear();
                 self.cargar_ram();
             }
         });
         ui.label(
             RichText::new(
                 "No hay botón de «limpiar RAM»: la memoria en caché el sistema la cede solo cuando hace falta. \
-                 Lo que de verdad libera RAM es cerrar programas que no estás usando.",
+                 Despliega un programa para elegir qué procesos cerrar.",
             )
             .size(12.0)
             .color(SUAVE),
@@ -702,57 +755,14 @@ impl App {
             ui.colored_label(ACENTO, RichText::new(aviso).strong());
         }
         ui.add_space(6.0);
-        let mayor = self.grupos.iter().map(|(g, _)| g.bytes).max().unwrap_or(1).max(1);
+        let mayor = self.grupos.iter().map(|f| f.g.bytes).max().unwrap_or(1).max(1);
         let total_ram = self.memoria.as_ref().map_or(0, |m| m.total);
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             if self.grupos.is_empty() {
                 ui.label("No hay ningún programa tuyo que use mucha memoria.");
             }
-            for (g, sel) in &mut self.grupos {
-                let marco = tarjeta_sel(ui, *sel, |ui| {
-                    ui.horizontal(|ui| {
-                        casilla(ui, if *sel { Marca::Si } else { Marca::No }, false);
-                        ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(tamano(g.bytes)).size(16.0).strong().color(ACENTO)));
-                        // Nombre y nº de procesos en una columna de ancho fijo: la barra siempre queda alineada.
-                        ui.vertical(|ui| {
-                            ui.set_width(240.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.add(egui::Label::new(RichText::new(&g.nombre).strong()).truncate());
-                            let n = g.pids.len();
-                            ui.label(RichText::new(if n == 1 { "1 proceso".to_string() } else { format!("{n} procesos") }).size(11.0).color(SUAVE));
-                        });
-                        let pct = g.bytes as f64 * 100.0 / total_ram.max(1) as f64;
-                        ui.add(
-                            egui::ProgressBar::new(g.bytes as f32 / mayor as f32)
-                                .fill(ACENTO.gamma_multiply(0.6))
-                                .desired_width((ui.available_width() - 62.0).max(40.0)),
-                        );
-                        ui.add_sized(
-                            [52.0, 18.0],
-                            egui::Label::new(RichText::new(format!("{pct:.1} %").replace('.', ",")).color(SUAVE)),
-                        );
-                    });
-                });
-                // Toda la fila es un botón: un clic marca o desmarca.
-                let clic = ui.interact(marco.rect, marco.id.with("clic"), egui::Sense::click());
-                if clic.clicked() {
-                    *sel = !*sel;
-                }
-                if clic.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                clic.on_hover_ui_at_pointer(|ui| {
-                    ui.set_max_width(290.0);
-                    ui.label(RichText::new(&g.nombre).size(16.0).strong());
-                    ui.label(RichText::new(tamano(g.bytes)).size(22.0).strong().color(ACENTO));
-                    let pct = g.bytes as f64 * 100.0 / total_ram.max(1) as f64;
-                    ui.label(
-                        RichText::new(format!("{pct:.1} % de la RAM total ({})", tamano(total_ram)).replace('.', ","))
-                            .color(SUAVE),
-                    );
-                    let n = g.pids.len();
-                    ui.label(format!("{n} proceso(s) · {} de media cada uno", tamano(g.bytes / n.max(1) as u64)));
-                });
+            for fila in &mut self.grupos {
+                fila_ram(ui, fila, mayor, total_ram);
                 ui.add_space(3.0);
             }
         });
@@ -760,22 +770,21 @@ impl App {
 
     fn pie_ram(&mut self, ui: &mut egui::Ui) {
         if self.cierre.is_some() {
-            ui.add(egui::ProgressBar::new(0.5).fill(ACENTO).text("Cerrando programas…").animate(true));
+            ui.add(egui::ProgressBar::new(0.5).fill(ACENTO).text("Cerrando procesos…").animate(true));
         } else {
-            let elegidos: Vec<&Grupo> = self.grupos.iter().filter(|(_, s)| *s).map(|(g, _)| g).collect();
-            let bytes: u64 = elegidos.iter().map(|g| g.bytes).sum();
+            let n: usize = self.grupos.iter().map(|f| f.sel.iter().filter(|s| **s).count()).sum();
+            let bytes: u64 = self.grupos.iter().map(FilaRam::bytes_sel).sum();
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tamano(bytes)).size(22.0).strong().color(ACENTO));
-                ui.label(RichText::new(format!("en {} programa(s) seleccionado(s)", elegidos.len())).color(SUAVE));
+                ui.label(RichText::new(format!("en {n} proceso(s) seleccionado(s)")).color(SUAVE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!elegidos.is_empty(), boton_principal("Cerrar seleccionados", ROJO, Color32::WHITE)).clicked() {
+                    if ui.add_enabled(n > 0, boton_principal("Cerrar seleccionados", ROJO, Color32::WHITE)).clicked() {
                         self.confirmar_cierre = true;
                     }
                 });
             });
         }
     }
-
     fn modales(&mut self, ctx: &egui::Context) {
         if let Some((accion, etapa)) = self.confirmar_admin {
             let respuesta = egui::Modal::new(egui::Id::unique("confirmar_admin")).show(ctx, |ui| {
@@ -868,7 +877,15 @@ impl App {
         }
 
         if self.confirmar_cierre {
-            let nombres: Vec<String> = self.grupos.iter().filter(|(_, s)| *s).map(|(g, _)| g.nombre.clone()).collect();
+            let nombres: Vec<String> = self
+                .grupos
+                .iter()
+                .filter(|f| f.sel.iter().any(|s| *s))
+                .map(|f| {
+                    let (k, n) = (f.sel.iter().filter(|s| **s).count(), f.sel.len());
+                    if k == n { f.g.nombre.clone() } else { format!("{} ({k} de {n} procesos)", f.g.nombre) }
+                })
+                .collect();
             let respuesta = egui::Modal::new(egui::Id::unique("confirmar_cierre")).show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.heading(format!("¿Cerrar {}?", nombres.join(", ")));
@@ -922,6 +939,17 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.revisar_hilos();
+        if self.pestana == Pestana::Ram
+            && self.auto_ram
+            && self.cierre.is_none()
+            && !self.confirmar_cierre
+            && self.preguntar_forzar.is_none()
+        {
+            if self.ultima_ram.elapsed() >= Duration::from_secs(3) {
+                self.cargar_ram();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
         let contexto = ui.ctx().clone();
         self.revisar_admin(&contexto);
         let barra = |margen_y: i8| egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18, margen_y));
@@ -935,6 +963,12 @@ impl eframe::App for App {
             Pestana::Ram => {
                 egui::Panel::bottom("pie_ram").frame(barra(12)).show(ui, |ui| self.pie_ram(ui));
                 egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| self.vista_ram(ui));
+            }
+            Pestana::Novedades => {
+                egui::CentralPanel::default().frame(cuerpo).show(ui, vista_novedades);
+            }
+            Pestana::Acerca => {
+                egui::CentralPanel::default().frame(cuerpo).show(ui, vista_acerca);
             }
         }
         let ctx = ui.ctx().clone();
@@ -1372,4 +1406,308 @@ fn fila_hija(ui: &mut egui::Ui, p: &mut Propuesta) {
             });
         });
     ui.add_space(3.0);
+}
+// ───────────────────────────── RAM por procesos ─────────────────────────────
+
+/// Un programa de la lista de RAM, con qué procesos suyos están marcados.
+struct FilaRam {
+    g: Grupo,
+    sel: Vec<bool>,
+    abierto: bool,
+}
+
+impl FilaRam {
+    fn marca(&self) -> Marca {
+        let k = self.sel.iter().filter(|s| **s).count();
+        if k == 0 {
+            Marca::No
+        } else if k == self.sel.len() {
+            Marca::Si
+        } else {
+            Marca::Parcial
+        }
+    }
+
+    fn pids_sel(&self) -> Vec<Pid> {
+        self.g.detalle.iter().zip(&self.sel).filter(|(_, s)| **s).map(|((p, _), _)| *p).collect()
+    }
+
+    fn bytes_sel(&self) -> u64 {
+        self.g.detalle.iter().zip(&self.sel).filter(|(_, s)| **s).map(|((_, b), _)| *b).sum()
+    }
+}
+
+/// Semáforo de la memoria del sistema: verde, amarillo desde el 60 %, rojo desde el 80 %.
+fn color_uso(pct: f64) -> Color32 {
+    if pct >= 80.0 {
+        ROJO
+    } else if pct >= 60.0 {
+        AMBAR
+    } else {
+        ACENTO
+    }
+}
+
+/// Lo mismo para un programa, según la parte de la RAM total que se lleva.
+fn color_prog(pct: f64) -> Color32 {
+    if pct >= 25.0 {
+        ROJO
+    } else if pct >= 10.0 {
+        AMBAR
+    } else {
+        ACENTO
+    }
+}
+
+fn punto(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 4.5, color);
+}
+
+/// Un programa: pulsar la fila marca todos sus procesos; la flecha de la derecha despliega
+/// la lista para elegir procesos sueltos.
+fn fila_ram(ui: &mut egui::Ui, f: &mut FilaRam, mayor: u64, total_ram: u64) {
+    let marca = f.marca();
+    let n = f.g.detalle.len();
+    let k = f.sel.iter().filter(|s| **s).count();
+    let pct = f.g.bytes as f64 * 100.0 / total_ram.max(1) as f64;
+    let color = color_prog(pct);
+    let mut alternar = false;
+    let mut cambiar_todo = false;
+
+    tarjeta_sel(ui, marca != Marca::No, |ui| {
+        let cab = ui.horizontal(|ui| {
+            casilla(ui, marca, false);
+            ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(tamano(f.g.bytes)).size(16.0).strong().color(color)));
+            ui.vertical(|ui| {
+                ui.set_width(240.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add(egui::Label::new(RichText::new(&f.g.nombre).strong()).truncate());
+                let mut sub = if n == 1 { "1 proceso".to_string() } else { format!("{n} procesos") };
+                if k > 0 && k < n {
+                    sub.push_str(&format!(" · {k} seleccionado(s)"));
+                }
+                ui.label(RichText::new(sub).size(11.0).color(SUAVE));
+            });
+            let ancho = (ui.available_width() - 100.0).max(40.0);
+            ui.add(
+                egui::ProgressBar::new(f.g.bytes as f32 / mayor as f32)
+                    .fill(color.gamma_multiply(0.75))
+                    .desired_width(ancho),
+            );
+            ui.add_sized(
+                [52.0, 18.0],
+                egui::Label::new(RichText::new(format!("{pct:.1} %").replace('.', ",")).color(SUAVE)),
+            );
+            flecha(ui, f.abierto);
+        });
+        let rect = cab.response.rect;
+        let clic = ui.interact(rect, ui.scope_id().with(("cabecera", &f.g.nombre)), egui::Sense::click());
+        if clic.clicked() {
+            if clic.interact_pointer_pos().is_some_and(|p| p.x > rect.max.x - 40.0) {
+                alternar = true;
+            } else {
+                cambiar_todo = true;
+            }
+        }
+        if clic.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        clic.on_hover_ui_at_pointer(|ui| {
+            ui.set_max_width(290.0);
+            ui.label(RichText::new(&f.g.nombre).size(16.0).strong());
+            ui.label(RichText::new(tamano(f.g.bytes)).size(22.0).strong().color(color));
+            ui.label(
+                RichText::new(format!("{pct:.1} % de la RAM total ({})", tamano(total_ram)).replace('.', ",")).color(SUAVE),
+            );
+            ui.label(format!("{n} proceso(s) · {} de media cada uno", tamano(f.g.bytes / n.max(1) as u64)));
+            ui.label(RichText::new("Clic: marcar todo · flecha: ver procesos").size(11.0).color(SUAVE));
+        });
+
+        if f.abierto {
+            ui.add_space(8.0);
+            let mayor_proc = f.g.detalle.first().map_or(1, |d| d.1).max(1);
+            for (i, (pid, b)) in f.g.detalle.iter().enumerate() {
+                let sel = f.sel[i];
+                let marco = egui::Frame::new()
+                    .fill(if sel { Color32::from_rgb(25, 72, 65) } else { FONDO })
+                    .corner_radius(8.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            casilla(ui, if sel { Marca::Si } else { Marca::No }, false);
+                            ui.add_sized([86.0, 18.0], egui::Label::new(RichText::new(tamano(*b)).strong().color(ACENTO)));
+                            ui.add_sized(
+                                [110.0, 18.0],
+                                egui::Label::new(RichText::new(format!("PID {}", pid.as_u32())).color(SUAVE)),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(*b as f32 / mayor_proc as f32)
+                                    .fill(ACENTO.gamma_multiply(0.5))
+                                    .desired_width(ui.available_width().max(40.0)),
+                            );
+                        });
+                    })
+                    .response;
+                let clic = ui.interact(marco.rect, ui.scope_id().with(("proceso", pid.as_u32())), egui::Sense::click());
+                if clic.clicked() {
+                    f.sel[i] = !sel;
+                }
+                if clic.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.add_space(2.0);
+            }
+        }
+    });
+    if alternar {
+        f.abierto = !f.abierto;
+    }
+    if cambiar_todo {
+        let nuevo = marca != Marca::Si;
+        f.sel.iter_mut().for_each(|s| *s = nuevo);
+    }
+}
+
+// ───────────────────────────── Novedades y Acerca de ─────────────────────────────
+
+struct Version {
+    num: &'static str,
+    titulo: &'static str,
+    items: &'static [&'static str],
+}
+
+/// De la más nueva a la más antigua.
+const HISTORIAL: &[Version] = &[
+    Version {
+        num: "0.3.0",
+        titulo: "Actualizaciones, administrador y RAM por procesos",
+        items: &[
+            "Se actualiza solo: busca versiones nuevas al abrir, las descargas con un clic y se instalan al reiniciar o al cerrar. La descarga se verifica con SHA-256.",
+            "Permisos de administrador en Windows, con doble confirmación, para desactivar la hibernación y limpiar los componentes de Windows.",
+            "100 % Rust: sin ningún código en C. Las consultas a GitHub usan el curl del sistema.",
+            "Memoria RAM: despliega cada programa y elige qué procesos cerrar. El uso se colorea: verde, amarillo desde el 60 % y rojo desde el 80 %.",
+            "Actualización automática opcional de la lista de RAM y filtro por nombre.",
+            "Nuevas pestañas: Novedades y Acerca de.",
+            "Barra del disco continua, con separadores, una ventanita al pasar el ratón e iconos por categoría.",
+            "El código vive en GitHub (chortas-group/sweepr), con compilación automática para Windows, macOS y Linux.",
+        ],
+    },
+    Version {
+        num: "0.2.0",
+        titulo: "Interfaz nueva",
+        items: &[
+            "Tema oscuro con tarjetas, y un logo de píxeles: una escoba.",
+            "Las propuestas de borrado se agrupan y se despliegan; la casilla del grupo tiene tres estados (vacía, marcada y «algunos» con una raya amarilla).",
+            "Cachés delicadas fuera de las propuestas: CacheStorage, la carpeta .cache entera y los componentes de Windows. Los modelos descargados salen solo como «revisar».",
+            "RAM: la fila entera cambia de color al seleccionar, y los datos exactos salen al pasar el ratón.",
+            "No se escanean las unidades de la nube (Google Drive, OneDrive…): borrar ahí borraría de la nube.",
+        ],
+    },
+    Version {
+        num: "0.1.0",
+        titulo: "Sweepr: escaneo completo del equipo",
+        items: &[
+            "Cambia el nombre de Barre a Sweepr.",
+            "Escanea los discos enteros y propone qué borrar, con el motivo de cada cosa: compilaciones, cachés, restos de programas desinstalados, versiones antiguas, emuladores y archivos grandes olvidados.",
+            "Se puede usar en una ventana o en la terminal (scan, ram y --dry-run).",
+            "Desglose del disco por categorías: sistema, aplicaciones, juegos, datos de apps, desarrollo, archivos personales y máquinas virtuales.",
+            "Memoria RAM: qué programas gastan más, y cerrar los que elijas.",
+        ],
+    },
+    Version {
+        num: "0.0.1",
+        titulo: "Barre: la primera versión, solo terminal",
+        items: &[
+            "Solo terminal, y solo tu carpeta personal.",
+            "Buscaba cachés conocidas y las carpetas target/ y node_modules/, enseñaba una lista numerada y pedía confirmación antes de borrar.",
+            "No seguía enlaces simbólicos y avisaba si una carpeta se había usado hacía menos de una hora.",
+            "Probada con trampas: enlaces, archivos abiertos y de solo lectura.",
+        ],
+    },
+];
+
+fn vista_novedades(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("Novedades").size(24.0).strong());
+    ui.label(RichText::new("Lo que ha ido cambiando, de la primera versión a la actual.").color(SUAVE));
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        for v in HISTORIAL {
+            tarjeta(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("v{}", v.num)).size(20.0).strong().color(ACENTO));
+                    ui.label(RichText::new(v.titulo).size(16.0).strong());
+                    if v.num == VERSION {
+                        pastilla(ui, "ACTUAL", ACENTO);
+                    }
+                });
+                ui.add_space(4.0);
+                for it in v.items {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        punto(ui, SUAVE);
+                        ui.label(*it);
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+    });
+}
+
+fn area(ui: &mut egui::Ui, nombre: &str, texto: &str, color: Color32) {
+    tarjeta(ui, |ui| {
+        ui.label(RichText::new(nombre).size(17.0).strong().color(color));
+        ui.label(RichText::new(texto).color(SUAVE));
+    });
+}
+
+fn vista_acerca(ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            dibujar_logo(ui, 64.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new("Sweepr").size(28.0).strong());
+                ui.label(RichText::new(format!("Versión {VERSION} · hecho en Rust")).color(SUAVE));
+                ui.label("Un proyecto de Chortas Digital, la división de desarrollo de software de CHORTAS Group.");
+            });
+        });
+        ui.add_space(16.0);
+        ui.label(RichText::new("Quiénes somos").size(20.0).strong());
+        ui.label(
+            RichText::new("CHORTAS Group es un grupo tecnológico con cuatro áreas. Sweepr sale de la primera: construimos las herramientas que nos hacen falta, y también las tuyas.")
+                .color(SUAVE),
+        );
+        ui.add_space(8.0);
+        ui.columns(2, |c| {
+            area(&mut c[0], "Chortas Digital", "Webs, software a medida, integraciones y consultoría técnica. Aquí nace Sweepr.", ACENTO);
+            area(&mut c[1], "Chortas Cloud", "Máquinas virtuales y alojamiento para tus proyectos.", Color32::from_rgb(59, 130, 246));
+        });
+        ui.add_space(4.0);
+        ui.columns(2, |c| {
+            area(&mut c[0], "Chortas Security", "Ciberseguridad: pruebas de intrusión, cumplimiento y consultoría.", Color32::from_rgb(249, 115, 22));
+            area(&mut c[1], "Chortas Media", "Productos para el público general.", Color32::from_rgb(168, 85, 247));
+        });
+        ui.add_space(14.0);
+        egui::Frame::new()
+            .fill(SEL_FONDO)
+            .stroke(Stroke::new(1.0, ACENTO.gamma_multiply(0.7)))
+            .corner_radius(12.0)
+            .inner_margin(18.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("¿Tienes un proyecto en mente?").size(20.0).strong());
+                ui.label("¿Una web para tu negocio, una herramienta a medida o conectar tus sistemas? Cuéntanos qué necesitas y lo hacemos realidad.");
+                ui.add_space(8.0);
+                if ui.add(boton_principal("Visitar chortas.com", ACENTO, Color32::BLACK)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://chortas.com"));
+                }
+            });
+        ui.add_space(12.0);
+        ui.label(RichText::new("Licencia MIT · © 2026 Chortas Group").size(12.0).color(SUAVE));
+    });
 }
