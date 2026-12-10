@@ -5,14 +5,16 @@
 //! 3. Descargada, se puede reiniciar ya o dejarlo: se instala sola al cerrar el programa.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use eframe::egui;
 use sha2::{Digest, Sha256};
+
+use crate::util::sin_ventana;
 
 pub const REPO: &str = "chortas-group/sweepr";
 const VERSION_ACTUAL: &str = env!("CARGO_PKG_VERSION");
@@ -113,24 +115,41 @@ impl Actualizador {
     }
 }
 
-fn agente(segundos: u64) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(segundos))).build().into()
+const AGENTE: &str = concat!("sweepr/", env!("CARGO_PKG_VERSION"));
+
+/// Descarga `url` a `destino` con `curl` (viene con Windows 10+, macOS y Linux), que usa los
+/// certificados del sistema: así Sweepr no necesita ninguna librería de cifrado propia y
+/// sigue siendo 100 % Rust. Devuelve el código HTTP.
+fn curl(url: &str, destino: &Path, segundos: u64, api: bool) -> Result<u16, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sSL", "--max-time", &segundos.to_string(), "-A", AGENTE]);
+    if api {
+        cmd.args(["-H", "Accept: application/vnd.github+json"]);
+    }
+    cmd.arg("-o").arg(destino).args(["-w", "%{http_code}", url]);
+    let salida = sin_ventana(&mut cmd)
+        .output()
+        .map_err(|e| format!("No encuentro «curl» para comprobar actualizaciones: {e}"))?;
+    let codigo = String::from_utf8_lossy(&salida.stdout).trim().parse::<u16>().unwrap_or(0);
+    if codigo == 0 {
+        let m = String::from_utf8_lossy(&salida.stderr).trim().to_string();
+        return Err(if m.is_empty() { "Sin conexión".into() } else { m });
+    }
+    Ok(codigo)
 }
 
 fn consultar() -> Result<Estado, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let respuesta = agente(20)
-        .get(&url)
-        .header("User-Agent", concat!("sweepr/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call();
-    let mut respuesta = match respuesta {
-        Ok(r) => r,
+    let temporal = std::env::temp_dir().join(format!("sweepr-release-{}.json", std::process::id()));
+    let codigo = curl(&url, &temporal, 20, true);
+    let texto = fs::read_to_string(&temporal).unwrap_or_default();
+    let _ = fs::remove_file(&temporal);
+    match codigo? {
+        200 => {}
         // Todavía no hay ninguna versión publicada (o el repositorio es privado).
-        Err(ureq::Error::StatusCode(404)) => return Ok(Estado::AlDia),
-        Err(e) => return Err(format!("No se pudo comprobar: {e}")),
-    };
-    let texto = respuesta.body_mut().read_to_string().map_err(|e| format!("Respuesta no válida: {e}"))?;
+        404 => return Ok(Estado::AlDia),
+        otro => return Err(format!("GitHub respondió {otro}")),
+    }
     let json: serde_json::Value = serde_json::from_str(&texto).map_err(|e| format!("Respuesta no válida: {e}"))?;
     let etiqueta = json["tag_name"].as_str().ok_or("La versión no tiene nombre")?;
     let version = etiqueta.trim_start_matches('v').to_string();
@@ -152,30 +171,38 @@ fn consultar() -> Result<Estado, String> {
 
 fn bajar(version: &str, url: &str, url_sha: Option<&str>) -> Result<PathBuf, String> {
     let mal = |e: &dyn std::fmt::Display| format!("Descarga fallida: {e}");
-    let agente = agente(600);
-    let ua = concat!("sweepr/", env!("CARGO_PKG_VERSION"));
+    let carpeta = std::env::temp_dir();
 
     let esperada = match url_sha {
         Some(u) => {
-            let texto = agente.get(u).header("User-Agent", ua).call().map_err(|e| mal(&e))?.body_mut().read_to_string().map_err(|e| mal(&e))?;
+            let f = carpeta.join(format!("sweepr-update-{version}.sha256"));
+            let codigo = curl(u, &f, 30, false);
+            let texto = fs::read_to_string(&f).unwrap_or_default();
+            let _ = fs::remove_file(&f);
+            if codigo? != 200 {
+                return Err("No se pudo descargar la huella SHA-256".into());
+            }
             Some(texto.split_whitespace().next().unwrap_or("").to_lowercase())
         }
         None => None,
     };
 
-    let destino = std::env::temp_dir().join(format!("sweepr-update-{version}{}", if cfg!(windows) { ".exe" } else { "" }));
-    let mut cuerpo = agente.get(url).header("User-Agent", ua).call().map_err(|e| mal(&e))?.into_body();
-    let mut lector = cuerpo.with_config().limit(500 * 1024 * 1024).reader();
-    let mut archivo = fs::File::create(&destino).map_err(|e| mal(&e))?;
+    let destino = carpeta.join(format!("sweepr-update-{version}{}", if cfg!(windows) { ".exe" } else { "" }));
+    let codigo = curl(url, &destino, 600, false)?;
+    if codigo != 200 {
+        let _ = fs::remove_file(&destino);
+        return Err(format!("GitHub respondió {codigo}"));
+    }
+
+    let mut archivo = fs::File::open(&destino).map_err(|e| mal(&e))?;
     let mut huella = Sha256::new();
     let mut trozo = vec![0u8; 64 * 1024];
     loop {
-        let n = lector.read(&mut trozo).map_err(|e| mal(&e))?;
+        let n = archivo.read(&mut trozo).map_err(|e| mal(&e))?;
         if n == 0 {
             break;
         }
         huella.update(&trozo[..n]);
-        archivo.write_all(&trozo[..n]).map_err(|e| mal(&e))?;
     }
     drop(archivo);
 
@@ -189,7 +216,6 @@ fn bajar(version: &str, url: &str, url_sha: Option<&str>) -> Result<PathBuf, Str
     hacer_ejecutable(&destino);
     Ok(destino)
 }
-
 #[cfg(unix)]
 fn hacer_ejecutable(p: &Path) {
     use std::os::unix::fs::PermissionsExt;

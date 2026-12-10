@@ -109,6 +109,8 @@ pub struct Consejo {
     pub titulo: String,
     pub detalle: String,
     pub bytes: u64,
+    /// Si Sweepr puede hacerlo por ti con permisos de administrador.
+    pub accion: Option<crate::admin::Accion>,
 }
 
 /// En qué se divide lo que ocupa un disco.
@@ -435,6 +437,7 @@ fn visitar(
                 titulo: format!("Máquina virtual sin usar · {}", n.nombre.to_string_lossy()),
                 detalle: format!("Sin usar desde {}. Si ya no la necesitas, bórrala desde VirtualBox/VMware.", hace(n.reciente)),
                 bytes: n.bytes,
+                accion: None,
             });
         }
         return;
@@ -621,7 +624,7 @@ fn buscar_versiones(n: &Nodo, ruta: &mut PathBuf, nivel: u32, out: &mut Vec<Prop
     }
 }
 
-/// "IntelliJIdea2025.3" → ("intellijidea", [2025, 3]). Nombres sin versión → None.
+/// "IntelliJIdea2025.3" > ("intellijidea", [2025, 3]). Nombres sin versión > None.
 fn version_de(nombre: &str) -> Option<(String, Vec<u64>)> {
     let i = nombre.find(|c: char| c.is_ascii_digit())?;
     let (prefijo, resto) = nombre.split_at(i);
@@ -639,13 +642,15 @@ fn consejos_del_sistema(raices: &[Raiz], consejos: &mut Vec<Consejo>) {
                 titulo: "Hibernación (hiberfil.sys)".into(),
                 detalle: "Si nunca hibernas el equipo, ejecuta «powercfg /h off» en una terminal de administrador.".into(),
                 bytes: f.bytes,
+                accion: Some(crate::admin::Accion::QuitarHibernacion),
             });
         }
         if let Some(w) = r.nodo.hijos.iter().find(|h| h.nombre.eq_ignore_ascii_case("Windows.old")) {
             consejos.push(Consejo {
                 titulo: "Instalación anterior de Windows (Windows.old)".into(),
-                detalle: "Liberador de espacio en disco → Limpiar archivos del sistema → «Instalaciones anteriores de Windows».".into(),
+                detalle: "Liberador de espacio en disco > Limpiar archivos del sistema > «Instalaciones anteriores de Windows».".into(),
                 bytes: w.bytes,
+                accion: None,
             });
         }
         if let Some(winsxs) = r.nodo.hijos.iter().find(|h| h.nombre.eq_ignore_ascii_case("Windows")).and_then(|w| {
@@ -654,8 +659,9 @@ fn consejos_del_sistema(raices: &[Raiz], consejos: &mut Vec<Consejo>) {
         {
             consejos.push(Consejo {
                 titulo: "Componentes de Windows (WinSxS)".into(),
-                detalle: "Liberador de espacio en disco → Limpiar archivos del sistema → «Limpieza de actualizaciones de Windows».".into(),
+                detalle: "Liberador de espacio en disco > Limpiar archivos del sistema > «Limpieza de actualizaciones de Windows».".into(),
                 bytes: winsxs.bytes,
+                accion: Some(crate::admin::Accion::LimpiarComponentes),
             });
         }
     }
@@ -667,7 +673,7 @@ fn programas_grandes(raices: &[Raiz], l: &Lugares, consejos: &mut Vec<Consejo>) 
     for carpeta in &l.programas {
         let Some(n) = buscar(raices, carpeta) else { continue };
         for h in &n.hijos {
-            // Bajamos mientras casi todo esté en una subcarpeta (Epic Games → Fortnite).
+            // Bajamos mientras casi todo esté en una subcarpeta (Epic Games > Fortnite).
             let mut actual = h;
             for _ in 0..4 {
                 match actual.hijos.first() {
@@ -681,12 +687,13 @@ fn programas_grandes(raices: &[Raiz], l: &Lugares, consejos: &mut Vec<Consejo>) 
         }
     }
     grandes.sort_by_key(|g| std::cmp::Reverse(g.1));
-    let como = if cfg!(windows) { "Configuración → Aplicaciones" } else if cfg!(target_os = "macos") { "el Finder (arrástralo a la papelera)" } else { "tu gestor de paquetes" };
+    let como = if cfg!(windows) { "Configuración > Aplicaciones" } else if cfg!(target_os = "macos") { "el Finder (arrástralo a la papelera)" } else { "tu gestor de paquetes" };
     for (nombre, bytes) in grandes.into_iter().take(6) {
         consejos.push(Consejo {
             titulo: format!("Programa grande · {nombre}"),
             detalle: format!("Si ya no lo usas, desinstálalo desde {como}."),
             bytes,
+            accion: None,
         });
     }
 }

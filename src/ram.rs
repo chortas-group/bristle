@@ -114,7 +114,7 @@ impl Ram {
             for pid in trozo {
                 cmd.arg("/PID").arg(pid.as_u32().to_string());
             }
-            let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+            let _ = crate::util::sin_ventana(&mut cmd).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
         #[cfg(not(windows))]
         for pid in pids {

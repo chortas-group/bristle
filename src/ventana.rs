@@ -11,6 +11,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, Margin, RichText, Stroke};
 use sysinfo::Pid;
 
+use crate::admin::{self, Accion};
 use crate::borrar;
 use crate::escaneo::{self, Disco, Progreso};
 use crate::logo;
@@ -109,6 +110,13 @@ struct App {
     preguntar_reinicio: bool,
     preguntado: bool,
     error_act: Option<String>,
+    // Permisos de administrador (Windows)
+    admin: bool,
+    elevando: Option<std::process::Child>,
+    aviso_admin: Option<String>,
+    confirmar_admin: Option<(Accion, u8)>,
+    ejecutando_admin: Option<(Accion, JoinHandle<Result<String, String>>)>,
+    res_admin: Option<(Accion, Result<String, String>)>,
     // RAM
     ram: Option<Ram>,
     memoria: Option<Memoria>,
@@ -138,6 +146,12 @@ impl App {
             preguntar_reinicio: false,
             preguntado: false,
             error_act: None,
+            admin: admin::es_admin(),
+            elevando: None,
+            aviso_admin: None,
+            confirmar_admin: None,
+            ejecutando_admin: None,
+            res_admin: None,
             ram: None,
             memoria: None,
             grupos: Vec::new(),
@@ -156,7 +170,11 @@ impl App {
     }
 
     fn ocupado(&self) -> bool {
-        self.escaneo.is_some() || self.borrado.is_some() || self.cierre.is_some()
+        self.escaneo.is_some()
+            || self.borrado.is_some()
+            || self.cierre.is_some()
+            || self.elevando.is_some()
+            || self.ejecutando_admin.is_some()
     }
 
     // ───────────────────────────── hilos ─────────────────────────────
@@ -221,6 +239,27 @@ impl App {
         }));
     }
 
+    /// Sigue la petición de permisos y la acción de administrador que esté en marcha.
+    fn revisar_admin(&mut self, ctx: &egui::Context) {
+        if let Some(hijo) = &mut self.elevando
+            && let Ok(Some(estado)) = hijo.try_wait()
+        {
+            self.elevando = None;
+            if estado.success() {
+                // Windows ha abierto otra copia con permisos: esta ya sobra.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.aviso_admin = Some("No se han concedido permisos de administrador.".into());
+            }
+        }
+        if self.ejecutando_admin.as_ref().is_some_and(|(_, h)| h.is_finished())
+            && let Some((accion, hilo)) = self.ejecutando_admin.take()
+        {
+            let r = hilo.join().unwrap_or_else(|_| Err("La acción ha fallado".into()));
+            self.res_admin = Some((accion, r));
+        }
+    }
+
     fn revisar_hilos(&mut self) {
         if self.escaneo.as_ref().is_some_and(|(_, h)| h.is_finished())
             && let Some((_, hilo)) = self.escaneo.take()
@@ -263,7 +302,7 @@ impl App {
                 let ahora = self.memoria.as_ref().map_or(0, |m| m.disponible);
                 let signo = if ahora >= self.antes_ram { "+" } else { "-" };
                 let mut aviso = format!(
-                    "RAM disponible: {} → {} ({signo}{})",
+                    "RAM disponible: {} > {} ({signo}{})",
                     tamano(self.antes_ram),
                     tamano(ahora),
                     tamano(ahora.abs_diff(self.antes_ram))
@@ -517,6 +556,50 @@ impl App {
                         .color(SUAVE),
                 );
                 ui.add_space(4.0);
+                if cfg!(windows) && informe.consejos.iter().any(|c| c.accion.is_some()) {
+                    tarjeta(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Permisos de administrador").strong());
+                                let texto = if self.admin {
+                                    "Sweepr tiene permisos de administrador. Cada acción te pedirá doble confirmación."
+                                } else if self.elevando.is_some() {
+                                    "Esperando a que aceptes la ventana de Windows…"
+                                } else {
+                                    "Algunas acciones necesitan permisos de administrador. Windows te pedirá confirmación."
+                                };
+                                ui.label(RichText::new(texto).color(if self.admin { ACENTO } else { SUAVE }));
+                                if let Some(a) = &self.aviso_admin {
+                                    ui.colored_label(ROJO, a);
+                                }
+                            });
+                            if !self.admin && self.elevando.is_none() {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(boton_principal("Añadir permisos de administrador", AMBAR, Color32::BLACK).min_size(egui::vec2(260.0, 34.0))).clicked() {
+                                        self.aviso_admin = None;
+                                        match admin::pedir_permisos() {
+                                            Ok(hijo) => self.elevando = Some(hijo),
+                                            Err(e) => self.aviso_admin = Some(e),
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some((a, r)) = &self.res_admin {
+                    match r {
+                        Ok(m) => ui.colored_label(ACENTO, RichText::new(format!("{}: {m}", a.titulo())).strong()),
+                        Err(e) => ui.colored_label(ROJO, format!("{}: {e}", a.titulo())),
+                    };
+                }
+                if let Some((a, _)) = &self.ejecutando_admin {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(format!("Ejecutando «{}»… puede tardar unos minutos.", a.titulo()));
+                    });
+                }
                 for c in &informe.consejos {
                     tarjeta(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -525,6 +608,17 @@ impl App {
                                 ui.label(RichText::new(&c.titulo).strong());
                                 ui.label(RichText::new(&c.detalle).color(SUAVE));
                             });
+                            if let Some(a) = c.accion
+                                && cfg!(windows)
+                            {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let libre = self.admin && self.ejecutando_admin.is_none();
+                                    let boton = egui::Button::new(RichText::new(a.titulo()).strong()).corner_radius(8.0);
+                                    if ui.add_enabled(libre, boton).on_disabled_hover_text("Primero añade permisos de administrador").clicked() {
+                                        self.confirmar_admin = Some((a, 1));
+                                    }
+                                });
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -683,6 +777,38 @@ impl App {
     }
 
     fn modales(&mut self, ctx: &egui::Context) {
+        if let Some((accion, etapa)) = self.confirmar_admin {
+            let respuesta = egui::Modal::new(egui::Id::unique("confirmar_admin")).show(ctx, |ui| {
+                ui.set_width(470.0);
+                if etapa == 1 {
+                    ui.heading(accion.titulo());
+                    ui.label(accion.detalle());
+                    ui.label(RichText::new("Se ejecutará con permisos de administrador.").color(SUAVE));
+                } else {
+                    ui.heading("Última confirmación");
+                    ui.label(format!("Vas a ejecutar: {}.", accion.titulo()));
+                    ui.colored_label(AMBAR, "Sweepr no puede deshacer esta acción. ¿Seguro que quieres hacerlo ahora?");
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        self.confirmar_admin = None;
+                    }
+                    if etapa == 1 {
+                        if ui.add(boton_principal("Continuar", ACENTO, Color32::BLACK)).clicked() {
+                            self.confirmar_admin = Some((accion, 2));
+                        }
+                    } else if ui.add(boton_principal("Sí, ejecutar ahora", ROJO, Color32::WHITE)).clicked() {
+                        self.confirmar_admin = None;
+                        self.res_admin = None;
+                        self.ejecutando_admin = Some((accion, thread::spawn(move || accion.ejecutar())));
+                    }
+                });
+            });
+            if respuesta.should_close() {
+                self.confirmar_admin = None;
+            }
+        }
         if let Estado::Lista { .. } = self.act.estado()
             && !self.preguntado
         {
@@ -796,6 +922,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.revisar_hilos();
+        let contexto = ui.ctx().clone();
+        self.revisar_admin(&contexto);
         let barra = |margen_y: i8| egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18, margen_y));
         egui::Panel::top("cabecera").frame(barra(10)).show(ui, |ui| self.cabecera(ui));
         let cuerpo = egui::Frame::new().fill(FONDO).inner_margin(Margin::symmetric(20, 14));

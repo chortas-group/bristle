@@ -14,14 +14,13 @@ strip = true
 codegen-units = 1
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11"] }
 egui_extras = { version = "0.38.0", features = ["svg"] }
 rayon = "1.12.0"
 self-replace = "1.5.1"
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
-ureq = "3.6.0"
 
 [target."cfg(windows)".dependencies]
 winreg = "0.56.0"

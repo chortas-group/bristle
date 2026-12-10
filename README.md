@@ -2,11 +2,12 @@
 
 # Sweepr
 
-Escanea tu equipo, te enseña en qué se va el espacio y te propone qué borrar. También te dice qué programas gastan más RAM y cierra los que elijas. Windows, macOS y Linux, en un único ejecutable.
+Escanea tu equipo, te enseña en qué se va el espacio y te propone qué borrar. También te dice qué programas gastan más RAM y cierra los que elijas. Windows, macOS y Linux, en un único ejecutable. 100 % Rust (interfaz con egui): no hace falta ningún compilador de C para construirlo.
 
 - **Disco:** barra por colores (sistema, apps, juegos, datos de apps, desarrollo, archivos personales, máquinas virtuales…) y propuestas agrupadas: cachés, temporales, compilaciones (`target/`, `node_modules/`), restos de programas desinstalados, versiones antiguas, archivos grandes olvidados.
 - **RAM:** qué programa usa cuánto, y cerrarlos como si pulsaras la X.
 - **Seguro:** no borra ni cierra nada sin que lo marques y lo confirmes; no toca el sistema operativo ni las carpetas sincronizadas como discos de la nube; no sigue enlaces simbólicos.
+- **Administrador (Windows):** para lo que el sistema protege (desactivar la hibernación, limpiar componentes de Windows) hay un botón «Añadir permisos de administrador»: Windows te pide confirmación y Sweepr abre una copia con permisos. Cada acción pide doble confirmación.
 - **Se actualiza solo:** al abrir busca versiones nuevas; tú decides si descargarla, y puedes reiniciar ya o dejar que se instale al cerrar.
 
 ## Uso
@@ -20,7 +21,7 @@ sweepr ram [NAME]         programas que más RAM usan, y pregunta cuáles cerrar
 -h, --help   -V, --version
 ```
 
-Con `SWEEPR_NO_UPDATE=1` no comprueba actualizaciones.
+Con `SWEEPR_NO_UPDATE=1` no comprueba actualizaciones. Las actualizaciones usan `curl` (incluido en Windows 10+, macOS y Linux) con los certificados del sistema, y se verifican con SHA-256. En Linux la ventana usa X11 (también funciona en Wayland mediante XWayland).
 
 ## Instalar
 

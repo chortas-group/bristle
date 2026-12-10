@@ -2,6 +2,7 @@
 //! programs use the most RAM and closes the ones you pick. Opens a window by default;
 //! `scan` and `ram` work in the terminal (handy on servers without a desktop).
 
+mod admin;
 mod borrar;
 mod escaneo;
 mod logo;

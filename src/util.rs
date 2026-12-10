@@ -221,6 +221,15 @@ pub fn abrir_en_explorador(ruta: &Path) {
     let _ = r;
 }
 
+/// En Windows, evita que al lanzar un programa de fondo parpadee una ventana de consola.
+pub fn sin_ventana(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -242,3 +251,4 @@ mod pruebas {
         assert!(!dentro_de(Path::new(r"C:\Windows2"), Path::new(r"C:\Windows")));
     }
 }
+
