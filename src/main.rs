@@ -1,0 +1,120 @@
+//! Sweepr: scans the machine and proposes what to delete to free disk space; also shows which
+//! programs use the most RAM and closes the ones you pick. Opens a window by default;
+//! `scan` and `ram` work in the terminal (handy on servers without a desktop).
+
+mod borrar;
+mod escaneo;
+mod logo;
+mod programas;
+mod ram;
+mod reglas;
+mod terminal;
+mod util;
+mod update;
+mod ventana;
+
+use std::path::PathBuf;
+
+use util::VERSION;
+
+fn main() {
+    let mut dry_run = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => return help(),
+            "-V" | "--version" => return println!("sweepr {VERSION}"),
+            "-n" | "--dry-run" => dry_run = true,
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option '{a}'\n");
+                help();
+                std::process::exit(2);
+            }
+            _ => positional.push(arg),
+        }
+    }
+    // Pilas grandes: el escaneo baja recursivamente por carpetas muy anidadas.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(32 * 1024 * 1024).build_global();
+    let mut args = positional.into_iter();
+    let command = args.next();
+    let rest: Vec<String> = args.collect();
+
+    match command.as_deref() {
+        Some("scan") => terminal::disco(rest.into_iter().map(PathBuf::from).collect(), dry_run),
+        Some("ram") => terminal::ram(rest.first().map(String::as_str), dry_run),
+        None | Some("gui") => {
+            let tab_ram = rest.first().is_some_and(|a| a == "ram");
+            if !has_display() {
+                eprintln!("No display found: running in the terminal. Use `sweepr scan` or `sweepr ram`.\n");
+                return terminal::disco(Vec::new(), dry_run);
+            }
+            release_console();
+            if let Err(e) = ventana::abrir(tab_ram) {
+                eprintln!("error: could not open the window ({e}). Try `sweepr scan`.");
+                std::process::exit(1);
+            }
+        }
+        Some(other) => {
+            eprintln!("error: unknown command '{other}'\n");
+            help();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn help() {
+    println!(
+        "sweepr {VERSION} — scan the machine and propose what to delete; see what uses your RAM.
+
+USAGE:
+    sweepr [COMMAND] [OPTIONS]
+
+COMMANDS:
+    gui [ram]          Open the window (default). `gui ram` opens the RAM tab
+    scan [PATH...]     Scan all disks (or only PATH...) in the terminal and ask what to delete
+    ram [NAME]         List the programs using the most RAM and ask which to close
+                       (NAME: only programs whose name contains it)
+
+OPTIONS:
+    -n, --dry-run      Only list: never delete or close anything
+    -h, --help         Print help
+    -V, --version      Print version
+
+EXAMPLES:
+    sweepr                       open the window
+    sweepr scan --dry-run        see what could be freed, without deleting
+    sweepr scan ~/dev            scan only ~/dev
+    sweepr ram chrome            RAM used by programs called *chrome*
+
+Sweepr never deletes or closes anything without asking, and never touches the operating system."
+    );
+}
+
+/// On Linux without a desktop (a server over SSH) there is nowhere to open a window.
+fn has_display() -> bool {
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    } else {
+        true
+    }
+}
+
+/// On Windows, if Sweepr was started by double-click, close the black console behind the
+/// window. If it was started from a terminal, leave that alone.
+#[cfg(windows)]
+fn release_console() {
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut list = [0u32; 2];
+    // SAFETY: kernel32 calls that do not touch Rust memory; `list` outlives the call.
+    unsafe {
+        if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn release_console() {}

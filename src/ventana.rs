@@ -1,0 +1,1247 @@
+//! La ventana: pestaña Disco (escanear, revisar propuestas, borrar) y pestaña Memoria RAM.
+//! El trabajo pesado (escanear, borrar, cerrar programas) va en hilos aparte para que la
+//! ventana no se congele.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, Margin, RichText, Stroke};
+use sysinfo::Pid;
+
+use crate::borrar;
+use crate::escaneo::{self, Disco, Progreso};
+use crate::logo;
+use crate::ram::{Grupo, Memoria, Ram};
+use crate::reglas::{self, Cat, Informe, Propuesta, ResumenDisco, Riesgo};
+use crate::update::{Actualizador, Estado};
+use crate::util::{Lugares, VERSION, abrir_en_explorador, numero, tamano};
+
+// Paleta: oscura, con un único color de acento (el verde del logo).
+const FONDO: Color32 = Color32::from_rgb(11, 15, 25);
+const PANEL: Color32 = Color32::from_rgb(22, 30, 46);
+const BORDE: Color32 = Color32::from_rgb(45, 57, 78);
+const TEXTO: Color32 = Color32::from_rgb(226, 232, 240);
+const SUAVE: Color32 = Color32::from_rgb(148, 163, 184);
+const ACENTO: Color32 = Color32::from_rgb(52, 211, 153);
+const SEL_FONDO: Color32 = Color32::from_rgb(17, 50, 47);
+const ROJO: Color32 = Color32::from_rgb(239, 68, 68);
+const AMBAR: Color32 = Color32::from_rgb(251, 191, 36);
+
+pub fn abrir(en_ram: bool) -> eframe::Result {
+    let opciones = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Sweepr")
+            .with_icon(logo::icono(4))
+            .with_inner_size([1020.0, 760.0])
+            .with_min_inner_size([720.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Sweepr",
+        opciones,
+        Box::new(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            aplicar_tema(&cc.egui_ctx);
+            Ok(Box::new(App::nueva(en_ram, cc.egui_ctx.clone())))
+        }),
+    )
+}
+
+fn aplicar_tema(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXTO);
+    v.panel_fill = FONDO;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(8, 11, 19);
+    v.faint_bg_color = PANEL;
+    v.hyperlink_color = ACENTO;
+    v.selection.bg_fill = ACENTO.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, ACENTO);
+    v.window_corner_radius = 14.0.into();
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.corner_radius = 8.0.into();
+    }
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(33, 44, 64);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(33, 44, 64);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(45, 60, 86);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(45, 60, 86);
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        s.spacing.button_padding = egui::vec2(14.0, 6.0);
+        s.spacing.interact_size.y = 28.0;
+    });
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Pestana {
+    Disco,
+    Ram,
+}
+
+#[derive(Default)]
+struct Borrado {
+    hechas: AtomicUsize,
+    total: usize,
+    actual: Mutex<String>,
+}
+
+type ResultadoBorrado = Vec<(usize, (u64, u64))>;
+
+struct App {
+    pestana: Pestana,
+    lugares: Option<Lugares>,
+    // Disco
+    discos: Vec<(Disco, bool)>,
+    escaneo: Option<(Arc<Progreso>, JoinHandle<Informe>)>,
+    informe: Option<Informe>,
+    confirmar_borrado: bool,
+    borrado: Option<(Arc<Borrado>, JoinHandle<ResultadoBorrado>)>,
+    resultado: Option<(u64, u64)>,
+    /// Grupos de propuestas desplegados.
+    abiertos: HashSet<&'static str>,
+    // Actualizaciones
+    act: Actualizador,
+    preguntar_reinicio: bool,
+    preguntado: bool,
+    error_act: Option<String>,
+    // RAM
+    ram: Option<Ram>,
+    memoria: Option<Memoria>,
+    grupos: Vec<(Grupo, bool)>,
+    filtro: String,
+    confirmar_cierre: bool,
+    /// Disponible antes de cerrar, para enseñar cuánto se ha liberado.
+    antes_ram: u64,
+    cierre: Option<JoinHandle<Vec<Pid>>>,
+    preguntar_forzar: Option<Vec<Pid>>,
+    aviso_ram: Option<String>,
+}
+
+impl App {
+    fn nueva(en_ram: bool, ctx: egui::Context) -> Self {
+        let mut app = App {
+            pestana: if en_ram { Pestana::Ram } else { Pestana::Disco },
+            lugares: Lugares::detectar(),
+            discos: escaneo::discos().into_iter().map(|d| (d, true)).collect(),
+            escaneo: None,
+            informe: None,
+            confirmar_borrado: false,
+            borrado: None,
+            resultado: None,
+            abiertos: HashSet::new(),
+            act: Actualizador::nuevo(ctx),
+            preguntar_reinicio: false,
+            preguntado: false,
+            error_act: None,
+            ram: None,
+            memoria: None,
+            grupos: Vec::new(),
+            filtro: String::new(),
+            confirmar_cierre: false,
+            antes_ram: 0,
+            cierre: None,
+            preguntar_forzar: None,
+            aviso_ram: None,
+        };
+        app.act.buscar();
+        if en_ram {
+            app.cargar_ram();
+        }
+        app
+    }
+
+    fn ocupado(&self) -> bool {
+        self.escaneo.is_some() || self.borrado.is_some() || self.cierre.is_some()
+    }
+
+    // ───────────────────────────── hilos ─────────────────────────────
+
+    fn empezar_escaneo(&mut self) {
+        let Some(lugares) = self.lugares.clone() else { return };
+        let rutas: Vec<_> = self.discos.iter().filter(|(_, s)| *s).map(|(d, _)| d.punto.clone()).collect();
+        let progreso = Arc::new(Progreso::default());
+        let p = Arc::clone(&progreso);
+        // Pila grande: el escaneo baja recursivamente por carpetas muy anidadas.
+        let hilo = thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || reglas::escanear_y_analizar(&rutas, &p, &lugares));
+        if let Ok(hilo) = hilo {
+            self.escaneo = Some((progreso, hilo));
+            self.informe = None;
+            self.resultado = None;
+        }
+    }
+
+    fn empezar_borrado(&mut self) {
+        let (Some(informe), Some(lugares)) = (&self.informe, self.lugares.clone()) else { return };
+        let elegidas: Vec<(usize, Propuesta)> = informe
+            .propuestas
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.marcada && p.hecho.is_none())
+            .map(|(i, p)| (i, p.clone()))
+            .collect();
+        let estado = Arc::new(Borrado { total: elegidas.len(), ..Default::default() });
+        let e = Arc::clone(&estado);
+        let hilo = thread::spawn(move || {
+            let mut hechos = Vec::new();
+            for (i, p) in elegidas {
+                if let Ok(mut a) = e.actual.lock() {
+                    *a = p.titulo.clone();
+                }
+                hechos.push((i, borrar::propuesta(&p, &lugares)));
+                e.hechas.fetch_add(1, Relaxed);
+            }
+            hechos
+        });
+        self.borrado = Some((estado, hilo));
+    }
+
+    fn empezar_cierre(&mut self) {
+        let pids: Vec<Pid> = self.grupos.iter().filter(|(_, s)| *s).flat_map(|(g, _)| g.pids.clone()).collect();
+        self.antes_ram = self.memoria.as_ref().map_or(0, |m| m.disponible);
+        self.aviso_ram = None;
+        self.cierre = Some(thread::spawn(move || {
+            let Some(mut ram) = Ram::nueva() else { return Vec::new() };
+            ram.pedir_cierre(&pids);
+            ram.esperar(&pids, Duration::from_secs(6))
+        }));
+    }
+
+    fn forzar(&mut self, pids: Vec<Pid>) {
+        self.cierre = Some(thread::spawn(move || {
+            let Some(mut ram) = Ram::nueva() else { return Vec::new() };
+            ram.forzar(&pids);
+            ram.esperar(&pids, Duration::from_secs(3))
+        }));
+    }
+
+    fn revisar_hilos(&mut self) {
+        if self.escaneo.as_ref().is_some_and(|(_, h)| h.is_finished())
+            && let Some((_, hilo)) = self.escaneo.take()
+        {
+            self.informe = hilo.join().ok();
+        }
+        if self.borrado.as_ref().is_some_and(|(_, h)| h.is_finished())
+            && let Some((_, hilo)) = self.borrado.take()
+        {
+            let hechos = hilo.join().unwrap_or_default();
+            let (mut liberado, mut queda) = (0, 0);
+            if let Some(informe) = &mut self.informe {
+                for (i, (l, q)) in hechos {
+                    liberado += l;
+                    queda += q;
+                    if let Some(p) = informe.propuestas.get_mut(i) {
+                        p.hecho = Some((l, q));
+                        p.marcada = false;
+                    }
+                }
+            }
+            self.resultado = Some((liberado, queda));
+            self.discos = escaneo::discos()
+                .into_iter()
+                .map(|d| {
+                    let sel = self.discos.iter().find(|(v, _)| v.punto == d.punto).is_none_or(|(_, s)| *s);
+                    (d, sel)
+                })
+                .collect();
+        }
+        if self.cierre.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(hilo) = self.cierre.take()
+        {
+            let vivos = hilo.join().unwrap_or_default();
+            if vivos.is_empty() || self.preguntar_forzar.is_some() {
+                let quedan = if vivos.is_empty() { None } else { Some(vivos.len()) };
+                self.preguntar_forzar = None;
+                thread::sleep(Duration::from_millis(500));
+                self.cargar_ram();
+                let ahora = self.memoria.as_ref().map_or(0, |m| m.disponible);
+                let signo = if ahora >= self.antes_ram { "+" } else { "-" };
+                let mut aviso = format!(
+                    "RAM disponible: {} → {} ({signo}{})",
+                    tamano(self.antes_ram),
+                    tamano(ahora),
+                    tamano(ahora.abs_diff(self.antes_ram))
+                );
+                if let Some(n) = quedan {
+                    aviso.push_str(&format!(" · {n} proceso(s) no se han podido cerrar"));
+                }
+                self.aviso_ram = Some(aviso);
+            } else {
+                self.preguntar_forzar = Some(vivos);
+            }
+        }
+    }
+
+    fn cargar_ram(&mut self) {
+        if self.ram.is_none() {
+            self.ram = Ram::nueva();
+        }
+        let filtro = self.filtro.trim().to_string();
+        if let Some(ram) = &mut self.ram {
+            self.memoria = Some(ram.memoria());
+            let antes: Vec<String> = self.grupos.iter().filter(|(_, s)| *s).map(|(g, _)| g.nombre.clone()).collect();
+            self.grupos = ram
+                .programas((!filtro.is_empty()).then_some(filtro.as_str()))
+                .into_iter()
+                .map(|g| {
+                    let sel = antes.contains(&g.nombre);
+                    (g, sel)
+                })
+                .collect();
+        }
+    }
+
+    // ───────────────────────────── vistas ─────────────────────────────
+
+    fn cabecera(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            dibujar_logo(ui, 36.0);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("Sweepr").size(20.0).strong());
+                ui.label(RichText::new(format!("v{VERSION}")).size(11.0).color(SUAVE));
+            });
+            ui.add_space(24.0);
+            let disco = boton_pestana(ui, self.pestana == Pestana::Disco, "Disco");
+            let ram = boton_pestana(ui, self.pestana == Pestana::Ram, "Memoria RAM");
+            if disco {
+                self.pestana = Pestana::Disco;
+            }
+            if ram {
+                self.pestana = Pestana::Ram;
+                self.cargar_ram();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.ui_actualizacion(ui));
+        });
+    }
+
+    /// A la derecha de la cabecera: el estado de las actualizaciones.
+    fn ui_actualizacion(&mut self, ui: &mut egui::Ui) {
+        let pequeno = |texto: &str, fondo: Color32, letra: Color32| {
+            egui::Button::new(RichText::new(texto).strong().color(letra)).fill(fondo).corner_radius(8.0)
+        };
+        if let Some(e) = self.error_act.clone() {
+            if ui.button("Cerrar aviso").clicked() {
+                self.error_act = None;
+            }
+            ui.label(RichText::new(e).size(12.0).color(ROJO));
+            return;
+        }
+        match self.act.estado() {
+            Estado::Inactivo | Estado::AlDia => {
+                if ui.button("Buscar actualizaciones").clicked() {
+                    self.act.buscar();
+                }
+                if matches!(self.act.estado(), Estado::AlDia) {
+                    ui.label(RichText::new("Estás al día").size(12.0).color(SUAVE));
+                }
+            }
+            Estado::Buscando => {
+                ui.label(RichText::new("Buscando actualizaciones…").size(12.0).color(SUAVE));
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+            Estado::Disponible { version, .. } => {
+                if ui.add(pequeno("Descargar", ACENTO, Color32::BLACK)).clicked() {
+                    self.act.descargar();
+                }
+                ui.label(RichText::new(format!("Versión {version} disponible")).color(AMBAR).strong());
+            }
+            Estado::Descargando { version } => {
+                ui.label(RichText::new(format!("Descargando {version}…")).size(12.0).color(SUAVE));
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+            Estado::Lista { version, .. } => {
+                if ui.add(pequeno("Reiniciar y actualizar", ACENTO, Color32::BLACK)).clicked() {
+                    self.reiniciar(ui.ctx());
+                }
+                ui.label(RichText::new(format!("{version} lista: se instalará al cerrar")).size(12.0).color(SUAVE));
+            }
+            Estado::Error(m) => {
+                if ui.button("Reintentar").clicked() {
+                    self.act.buscar();
+                }
+                ui.label(RichText::new("No se pudo comprobar").size(12.0).color(ROJO)).on_hover_text(m);
+            }
+        }
+    }
+
+    fn reiniciar(&mut self, ctx: &egui::Context) {
+        match self.act.instalar_y_reiniciar() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.error_act = Some(e),
+        }
+    }
+
+    fn disco(&mut self, ui: &mut egui::Ui) {
+        if let Some((p, _)) = &self.escaneo {
+            let p = Arc::clone(p);
+            return vista_escaneando(ui, &p);
+        }
+        if self.informe.is_some() {
+            self.vista_informe(ui);
+        } else {
+            self.vista_inicio(ui);
+        }
+    }
+
+    fn vista_inicio(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Recupera espacio en tu equipo").size(28.0).strong());
+        ui.label(
+            RichText::new(
+                "Sweepr revisa tus discos, te enseña en qué se va el espacio y te propone qué borrar: \
+                 compilaciones viejas, cachés, restos de programas que ya no tienes, versiones antiguas \
+                 y archivos grandes olvidados. No borra nada hasta que tú lo marques y lo confirmes.",
+            )
+            .size(14.0)
+            .color(SUAVE),
+        );
+        ui.add_space(18.0);
+        ui.label(RichText::new("DISCOS").size(12.0).strong().color(SUAVE));
+        for (d, sel) in &mut self.discos {
+            tarjeta(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(sel, "");
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(d.punto.display().to_string()).size(17.0).strong());
+                        if !d.nombre.is_empty() {
+                            ui.label(RichText::new(&d.nombre).size(12.0).color(SUAVE));
+                        }
+                    });
+                    ui.add_space(12.0);
+                    let usado = d.total.saturating_sub(d.libre);
+                    ui.add(
+                        egui::ProgressBar::new(usado as f32 / d.total.max(1) as f32)
+                            .fill(ACENTO)
+                            .desired_width(ui.available_width().max(120.0))
+                            .text(format!("{} libres de {}", tamano(d.libre), tamano(d.total))),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+        }
+        if self.lugares.is_none() {
+            ui.colored_label(ROJO, "No encuentro tu carpeta personal: no puedo escanear.");
+        }
+        ui.add_space(18.0);
+        let alguno = self.discos.iter().any(|(_, s)| *s) && self.lugares.is_some();
+        if ui.add_enabled(alguno, boton_principal("Escanear equipo", ACENTO, Color32::BLACK)).clicked() {
+            self.empezar_escaneo();
+        }
+    }
+
+    fn vista_informe(&mut self, ui: &mut egui::Ui) {
+        let Some(informe) = &mut self.informe else { return };
+        let seguro: u64 = informe.propuestas.iter().filter(|p| p.riesgo == Riesgo::Seguro && p.hecho.is_none()).map(|p| p.bytes).sum();
+        let revisar: u64 = informe.propuestas.iter().filter(|p| p.riesgo == Riesgo::Revisar && p.hecho.is_none()).map(|p| p.bytes).sum();
+        let mut volver = false;
+
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Resultado del escaneo").size(24.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Volver a escanear").clicked() {
+                        volver = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(format!(
+                    "{} revisados · {} archivos · {:.0} s · {} carpetas sin permiso (es normal)",
+                    tamano(informe.bytes),
+                    numero(informe.archivos),
+                    informe.segundos,
+                    numero(informe.sin_permiso)
+                ))
+                .color(SUAVE),
+            );
+            if informe.cancelado {
+                ui.colored_label(AMBAR, "Escaneo cancelado: lo de abajo está incompleto.");
+            }
+            if let Some((liberado, queda)) = self.resultado {
+                let mut texto = format!("Listo: has liberado {}.", tamano(liberado));
+                if queda > 0 {
+                    texto.push_str(&format!(" No se ha podido borrar {} (archivos abiertos o sin permiso).", tamano(queda)));
+                }
+                ui.colored_label(ACENTO, RichText::new(texto).strong().size(16.0));
+            }
+            ui.add_space(10.0);
+
+            ui.columns(3, |c| {
+                dato(&mut c[0], "Se puede borrar sin riesgo", tamano(seguro), ACENTO);
+                dato(&mut c[1], "Para revisar antes", tamano(revisar), AMBAR);
+                dato(&mut c[2], "Escaneado", tamano(informe.bytes), TEXTO);
+            });
+            ui.add_space(12.0);
+
+            for d in &informe.discos {
+                tarjeta_disco(ui, d);
+                ui.add_space(6.0);
+            }
+            if !informe.mas_grandes.is_empty() {
+                egui::CollapsingHeader::new(RichText::new("Carpetas más grandes").strong()).show(ui, |ui| {
+                    for (ruta, bytes) in &informe.mas_grandes {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(tamano(*bytes)).monospace()));
+                            ui.label(RichText::new(ruta.display().to_string()).color(SUAVE));
+                        });
+                    }
+                });
+            }
+            if informe.propuestas.is_empty() {
+                ui.add_space(10.0);
+                ui.label("No he encontrado nada que merezca la pena borrar.");
+            }
+            if !informe.propuestas.is_empty() {
+                ui.add_space(14.0);
+                ui.label(RichText::new("Qué se puede borrar").size(19.0).strong());
+                ui.label(
+                    RichText::new("Lo seguro viene ya marcado. Despliega un grupo para elegir elemento a elemento.")
+                        .color(SUAVE),
+                );
+                ui.add_space(4.0);
+                vista_grupos(ui, &mut informe.propuestas, &mut self.abiertos);
+            }
+            if !informe.consejos.is_empty() {
+                ui.add_space(14.0);
+                ui.label(RichText::new("Consejos").size(19.0).strong());
+                ui.label(
+                    RichText::new("Esto no lo borra Sweepr: necesita permisos de administrador o hacerse desde el propio programa.")
+                        .color(SUAVE),
+                );
+                ui.add_space(4.0);
+                for c in &informe.consejos {
+                    tarjeta(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tamano(c.bytes)).size(17.0).strong().color(AMBAR));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&c.titulo).strong());
+                                ui.label(RichText::new(&c.detalle).color(SUAVE));
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(8.0);
+        });
+        if volver {
+            self.informe = None;
+            self.resultado = None;
+        }
+    }
+
+    fn pie_disco(&mut self, ui: &mut egui::Ui) {
+        if let Some((estado, _)) = &self.borrado {
+            let hechas = estado.hechas.load(Relaxed);
+            let actual = estado.actual.lock().map(|a| a.clone()).unwrap_or_default();
+            ui.add(
+                egui::ProgressBar::new(hechas as f32 / estado.total.max(1) as f32)
+                    .fill(ACENTO)
+                    .text(format!("Borrando {}/{} · {actual}", hechas + 1, estado.total))
+                    .animate(true),
+            );
+        } else if let Some(informe) = &self.informe {
+            let elegidas: Vec<&Propuesta> = informe.propuestas.iter().filter(|p| p.marcada && p.hecho.is_none()).collect();
+            let bytes: u64 = elegidas.iter().map(|p| p.bytes).sum();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tamano(bytes)).size(22.0).strong().color(ACENTO));
+                ui.label(RichText::new(format!("seleccionados en {} elemento(s)", elegidas.len())).color(SUAVE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!elegidas.is_empty(), boton_principal("Borrar seleccionados", ROJO, Color32::WHITE)).clicked() {
+                        self.confirmar_borrado = true;
+                    }
+                });
+            });
+        } else {
+            ui.label(RichText::new("Marca los discos y pulsa «Escanear equipo».").color(SUAVE));
+        }
+    }
+
+    fn vista_ram(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Memoria RAM").size(24.0).strong());
+        if let Some(m) = &self.memoria {
+            tarjeta(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tamano(m.usada())).size(26.0).strong());
+                    ui.label(
+                        RichText::new(format!("en uso de {} · {} %", tamano(m.total), m.usada() * 100 / m.total.max(1)))
+                            .color(SUAVE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{} disponibles", tamano(m.disponible))).color(ACENTO).strong());
+                    });
+                });
+                ui.add(
+                    egui::ProgressBar::new(m.usada() as f32 / m.total.max(1) as f32)
+                        .fill(ACENTO)
+                        .desired_width(ui.available_width()),
+                );
+            });
+        } else {
+            ui.colored_label(ROJO, "No puedo leer la memoria de este sistema.");
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let buscar = ui.add(egui::TextEdit::singleline(&mut self.filtro).hint_text("Buscar programa…").desired_width(240.0));
+            if buscar.changed() || ui.button("Actualizar").clicked() {
+                self.cargar_ram();
+            }
+        });
+        ui.label(
+            RichText::new(
+                "No hay botón de «limpiar RAM»: la memoria en caché el sistema la cede solo cuando hace falta. \
+                 Lo que de verdad libera RAM es cerrar programas que no estás usando.",
+            )
+            .size(12.0)
+            .color(SUAVE),
+        );
+        if let Some(aviso) = &self.aviso_ram {
+            ui.colored_label(ACENTO, RichText::new(aviso).strong());
+        }
+        ui.add_space(6.0);
+        let mayor = self.grupos.iter().map(|(g, _)| g.bytes).max().unwrap_or(1).max(1);
+        let total_ram = self.memoria.as_ref().map_or(0, |m| m.total);
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            if self.grupos.is_empty() {
+                ui.label("No hay ningún programa tuyo que use mucha memoria.");
+            }
+            for (g, sel) in &mut self.grupos {
+                let marco = tarjeta_sel(ui, *sel, |ui| {
+                    ui.horizontal(|ui| {
+                        casilla(ui, if *sel { Marca::Si } else { Marca::No }, false);
+                        ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(tamano(g.bytes)).size(16.0).strong().color(ACENTO)));
+                        // Nombre y nº de procesos en una columna de ancho fijo: la barra siempre queda alineada.
+                        ui.vertical(|ui| {
+                            ui.set_width(240.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add(egui::Label::new(RichText::new(&g.nombre).strong()).truncate());
+                            let n = g.pids.len();
+                            ui.label(RichText::new(if n == 1 { "1 proceso".to_string() } else { format!("{n} procesos") }).size(11.0).color(SUAVE));
+                        });
+                        let pct = g.bytes as f64 * 100.0 / total_ram.max(1) as f64;
+                        ui.add(
+                            egui::ProgressBar::new(g.bytes as f32 / mayor as f32)
+                                .fill(ACENTO.gamma_multiply(0.6))
+                                .desired_width((ui.available_width() - 62.0).max(40.0)),
+                        );
+                        ui.add_sized(
+                            [52.0, 18.0],
+                            egui::Label::new(RichText::new(format!("{pct:.1} %").replace('.', ",")).color(SUAVE)),
+                        );
+                    });
+                });
+                // Toda la fila es un botón: un clic marca o desmarca.
+                let clic = ui.interact(marco.rect, marco.id.with("clic"), egui::Sense::click());
+                if clic.clicked() {
+                    *sel = !*sel;
+                }
+                if clic.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                clic.on_hover_ui_at_pointer(|ui| {
+                    ui.set_max_width(290.0);
+                    ui.label(RichText::new(&g.nombre).size(16.0).strong());
+                    ui.label(RichText::new(tamano(g.bytes)).size(22.0).strong().color(ACENTO));
+                    let pct = g.bytes as f64 * 100.0 / total_ram.max(1) as f64;
+                    ui.label(
+                        RichText::new(format!("{pct:.1} % de la RAM total ({})", tamano(total_ram)).replace('.', ","))
+                            .color(SUAVE),
+                    );
+                    let n = g.pids.len();
+                    ui.label(format!("{n} proceso(s) · {} de media cada uno", tamano(g.bytes / n.max(1) as u64)));
+                });
+                ui.add_space(3.0);
+            }
+        });
+    }
+
+    fn pie_ram(&mut self, ui: &mut egui::Ui) {
+        if self.cierre.is_some() {
+            ui.add(egui::ProgressBar::new(0.5).fill(ACENTO).text("Cerrando programas…").animate(true));
+        } else {
+            let elegidos: Vec<&Grupo> = self.grupos.iter().filter(|(_, s)| *s).map(|(g, _)| g).collect();
+            let bytes: u64 = elegidos.iter().map(|g| g.bytes).sum();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tamano(bytes)).size(22.0).strong().color(ACENTO));
+                ui.label(RichText::new(format!("en {} programa(s) seleccionado(s)", elegidos.len())).color(SUAVE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!elegidos.is_empty(), boton_principal("Cerrar seleccionados", ROJO, Color32::WHITE)).clicked() {
+                        self.confirmar_cierre = true;
+                    }
+                });
+            });
+        }
+    }
+
+    fn modales(&mut self, ctx: &egui::Context) {
+        if let Estado::Lista { .. } = self.act.estado()
+            && !self.preguntado
+        {
+            self.preguntado = true;
+            self.preguntar_reinicio = true;
+        }
+        if self.preguntar_reinicio {
+            let version = match self.act.estado() {
+                Estado::Lista { version, .. } => version,
+                _ => String::new(),
+            };
+            let respuesta = egui::Modal::new(egui::Id::unique("reinicio")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(format!("Actualización {version} descargada"));
+                ui.label("¿Reiniciar Sweepr ahora para instalarla? Si prefieres esperar, se instalará sola cuando cierres el programa.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Ahora no").clicked() {
+                        self.preguntar_reinicio = false;
+                    }
+                    if ui.add(boton_principal("Reiniciar ahora", ACENTO, Color32::BLACK)).clicked() {
+                        self.preguntar_reinicio = false;
+                        self.reiniciar(ctx);
+                    }
+                });
+            });
+            if respuesta.should_close() {
+                self.preguntar_reinicio = false;
+            }
+        }
+        if self.confirmar_borrado {
+            let (n, bytes, revisar) = self.informe.as_ref().map_or((0, 0, 0), |i| {
+                let e: Vec<&Propuesta> = i.propuestas.iter().filter(|p| p.marcada && p.hecho.is_none()).collect();
+                (e.len(), e.iter().map(|p| p.bytes).sum::<u64>(), e.iter().filter(|p| p.riesgo == Riesgo::Revisar).count())
+            });
+            let respuesta = egui::Modal::new(egui::Id::unique("confirmar_borrado")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(format!("¿Borrar {n} elemento(s), {}?", tamano(bytes)));
+                ui.label("No se puede deshacer.");
+                if revisar > 0 {
+                    ui.colored_label(AMBAR, format!("{revisar} de ellos son de «Revisa antes de borrar»."));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        self.confirmar_borrado = false;
+                    }
+                    if ui.add(boton_principal("Borrar", ROJO, Color32::WHITE)).clicked() {
+                        self.confirmar_borrado = false;
+                        self.empezar_borrado();
+                    }
+                });
+            });
+            if respuesta.should_close() {
+                self.confirmar_borrado = false;
+            }
+        }
+
+        if self.confirmar_cierre {
+            let nombres: Vec<String> = self.grupos.iter().filter(|(_, s)| *s).map(|(g, _)| g.nombre.clone()).collect();
+            let respuesta = egui::Modal::new(egui::Id::unique("confirmar_cierre")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(format!("¿Cerrar {}?", nombres.join(", ")));
+                ui.label("Se cerrarán como si pulsaras la X. Guarda antes lo que tengas abierto.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        self.confirmar_cierre = false;
+                    }
+                    if ui.add(boton_principal("Cerrar", ROJO, Color32::WHITE)).clicked() {
+                        self.confirmar_cierre = false;
+                        self.empezar_cierre();
+                    }
+                });
+            });
+            if respuesta.should_close() {
+                self.confirmar_cierre = false;
+            }
+        }
+
+        if let Some(vivos) = self.preguntar_forzar.clone()
+            && self.cierre.is_none()
+        {
+            let respuesta = egui::Modal::new(egui::Id::unique("forzar")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(format!("{} proceso(s) siguen abiertos", vivos.len()));
+                ui.label("No tienen ventana, o están esperando a que guardes algo. Si fuerzas el cierre, se pierde lo que no esté guardado.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Dejarlos abiertos").clicked() {
+                        self.preguntar_forzar = None;
+                        self.cargar_ram();
+                    }
+                    if ui.add(boton_principal("Forzar el cierre", ROJO, Color32::WHITE)).clicked() {
+                        self.forzar(vivos.clone());
+                    }
+                });
+            });
+            if respuesta.should_close() {
+                self.preguntar_forzar = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    /// Al cerrar, si hay una actualización descargada y no se instaló, se instala ahora.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.act.instalar();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.revisar_hilos();
+        let barra = |margen_y: i8| egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18, margen_y));
+        egui::Panel::top("cabecera").frame(barra(10)).show(ui, |ui| self.cabecera(ui));
+        let cuerpo = egui::Frame::new().fill(FONDO).inner_margin(Margin::symmetric(20, 14));
+        match self.pestana {
+            Pestana::Disco => {
+                egui::Panel::bottom("pie_disco").frame(barra(12)).show(ui, |ui| self.pie_disco(ui));
+                egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| self.disco(ui));
+            }
+            Pestana::Ram => {
+                egui::Panel::bottom("pie_ram").frame(barra(12)).show(ui, |ui| self.pie_ram(ui));
+                egui::CentralPanel::default().frame(cuerpo).show(ui, |ui| self.vista_ram(ui));
+            }
+        }
+        let ctx = ui.ctx().clone();
+        self.modales(&ctx);
+        if self.ocupado() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+}
+
+// ───────────────────────────── piezas de diseño ─────────────────────────────
+
+/// El logo, píxel a píxel.
+fn dibujar_logo(ui: &mut egui::Ui, lado: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(lado, lado), egui::Sense::hover());
+    let px = lado / 16.0;
+    for (y, fila) in logo::MAPA.iter().enumerate() {
+        for (x, c) in fila.chars().enumerate() {
+            if let Some([r, g, b]) = logo::color(c) {
+                let origen = egui::pos2(rect.min.x + x as f32 * px, rect.min.y + y as f32 * px);
+                let celda = egui::Rect::from_min_size(origen, egui::vec2(px + 0.6, px + 0.6));
+                ui.painter().rect_filled(celda, 0.0, Color32::from_rgb(r, g, b));
+            }
+        }
+    }
+}
+
+fn boton_pestana(ui: &mut egui::Ui, activa: bool, texto: &str) -> bool {
+    let color = if activa { Color32::BLACK } else { TEXTO };
+    let boton = egui::Button::new(RichText::new(texto).size(15.0).strong().color(color))
+        .fill(if activa { ACENTO } else { Color32::TRANSPARENT })
+        .corner_radius(20.0)
+        .min_size(egui::vec2(0.0, 32.0));
+    ui.add(boton).clicked()
+}
+
+fn boton_principal(texto: &str, fondo: Color32, letra: Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(texto).size(16.0).strong().color(letra))
+        .fill(fondo)
+        .corner_radius(10.0)
+        .min_size(egui::vec2(180.0, 38.0))
+}
+
+/// Una tarjeta redondeada con borde fino.
+fn tarjeta<R>(ui: &mut egui::Ui, contenido: impl FnOnce(&mut egui::Ui) -> R) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDE))
+        .corner_radius(12.0)
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            contenido(ui)
+        });
+}
+
+fn dato(ui: &mut egui::Ui, titulo: &str, valor: String, color: Color32) {
+    tarjeta(ui, |ui| {
+        ui.label(RichText::new(titulo).size(12.0).color(SUAVE));
+        ui.label(RichText::new(valor).size(26.0).strong().color(color));
+    });
+}
+
+fn pastilla(ui: &mut egui::Ui, texto: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(8, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(texto).size(11.0).strong().color(color));
+        });
+}
+
+fn icono_cat(c: Cat) -> egui::ImageSource<'static> {
+    match c {
+        Cat::Sistema => egui::include_image!("../assets/sistema.svg"),
+        Cat::Apps => egui::include_image!("../assets/apps.svg"),
+        Cat::Juegos => egui::include_image!("../assets/juegos.svg"),
+        Cat::DatosApps => egui::include_image!("../assets/datos.svg"),
+        Cat::Desarrollo => egui::include_image!("../assets/desarrollo.svg"),
+        Cat::Personal => egui::include_image!("../assets/personal.svg"),
+        Cat::Maquinas => egui::include_image!("../assets/maquinas.svg"),
+        Cat::Otros => egui::include_image!("../assets/otros.svg"),
+        Cat::SinAcceso => egui::include_image!("../assets/sinacceso.svg"),
+    }
+}
+
+fn descripcion_cat(c: Cat) -> &'static str {
+    match c {
+        Cat::Sistema => "El sistema operativo y sus archivos: Windows, archivo de paginación, hibernación, actualizaciones. Sweepr no lo toca.",
+        Cat::Apps => "Programas instalados (Program Files, Aplicaciones…). Se quitan desinstalándolos desde el sistema.",
+        Cat::Juegos => "Carpetas de juegos y lanzadores: Steam, Epic Games, Xbox, Riot…",
+        Cat::DatosApps => "Datos, ajustes y cachés de tus programas (AppData, Library, carpetas ocultas). Aquí está casi todo lo que se puede limpiar.",
+        Cat::Desarrollo => "Tus proyectos de código: repositorios Git, Cargo, Node, y sus compilaciones.",
+        Cat::Personal => "Documentos, descargas, fotos, vídeos y música.",
+        Cat::Maquinas => "Discos de máquinas virtuales (VirtualBox, VMware…). Se borran desde su programa.",
+        Cat::Otros => "Carpetas que no encajan en las demás categorías.",
+        Cat::SinAcceso => "Espacio que el sistema cuenta como usado pero que Sweepr no puede leer: carpetas protegidas, puntos de restauración, archivos del sistema.",
+    }
+}
+
+fn color_cat(c: Cat) -> Color32 {
+    let (r, g, b) = c.color();
+    Color32::from_rgb(r, g, b)
+}
+
+fn icono(ui: &mut egui::Ui, c: Cat, lado: f32) {
+    ui.add(egui::Image::new(icono_cat(c)).fit_to_exact_size(egui::vec2(lado, lado)).tint(color_cat(c)));
+}
+
+fn ayuda_cat(ui: &mut egui::Ui, c: Cat, d: &ResumenDisco) {
+    ui.set_max_width(320.0);
+    let col = color_cat(c);
+    let bytes = d.cats[c as usize];
+    let usado = d.total.saturating_sub(d.libre);
+    ui.horizontal(|ui| {
+        icono(ui, c, 20.0);
+        ui.label(RichText::new(c.nombre()).size(16.0).strong());
+    });
+    ui.label(RichText::new(tamano(bytes)).size(24.0).strong().color(col));
+    ui.label(
+        RichText::new(format!(
+            "{} % del disco · {} % del espacio usado",
+            bytes * 100 / d.total.max(1),
+            bytes * 100 / usado.max(1)
+        ))
+        .color(SUAVE),
+    );
+    ui.separator();
+    ui.label(descripcion_cat(c));
+}
+
+/// El disco como una barra dividida en colores: sistema, apps, juegos, archivos…
+/// Al pasar el ratón por un trozo sale una ventanita con más información.
+fn tarjeta_disco(ui: &mut egui::Ui, d: &ResumenDisco) {
+    tarjeta(ui, |ui| {
+        let usado = d.total.saturating_sub(d.libre);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(d.punto.display().to_string()).size(18.0).strong());
+            ui.label(RichText::new(format!("{} usados de {}", tamano(usado), tamano(d.total))).color(SUAVE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} libres", tamano(d.libre))).strong().color(ACENTO));
+            });
+        });
+        ui.add_space(2.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+        let total = d.total.max(1) as f32;
+        let mut x = rect.min.x;
+        let mut trozos: Vec<(Cat, egui::Rect)> = Vec::new();
+        for c in Cat::TODAS {
+            let bytes = d.cats[c as usize];
+            let ancho = (rect.width() * bytes as f32 / total).min(rect.max.x - x);
+            if ancho < 0.5 {
+                continue;
+            }
+            trozos.push((c, egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(ancho, rect.height()))));
+            x += ancho;
+        }
+        let encima = resp
+            .hover_pos()
+            .and_then(|p| trozos.iter().find(|(_, r)| p.x >= r.min.x && p.x < r.max.x).map(|(c, _)| *c));
+        let pintor = ui.painter();
+        pintor.rect_filled(rect, 8.0, Color32::from_rgb(8, 11, 19));
+        // Los trozos muy finos (menos de 4 px) no se dibujan aparte: se funden con el anterior,
+        // para no ver rayitas sueltas. Siguen contando al pasar el ratón.
+        let mut dibujo: Vec<(Cat, egui::Rect)> = Vec::new();
+        for (c, r) in &trozos {
+            if r.width() < 4.0
+                && let Some(ultimo) = dibujo.last_mut()
+            {
+                ultimo.1.max.x = r.max.x;
+                continue;
+            }
+            dibujo.push((*c, *r));
+        }
+        let n = dibujo.len();
+        for (i, (c, r)) in dibujo.iter().enumerate() {
+            let mut col = color_cat(*c);
+            if Some(*c) == encima {
+                col = col.lerp_to_gamma(Color32::WHITE, 0.3);
+            }
+            // Barra continua, redondeada solo en los extremos.
+            let izq = if i == 0 { 9 } else { 0 };
+            let der = if i + 1 == n { 9 } else { 0 };
+            let esquinas = egui::CornerRadius { nw: izq, sw: izq, ne: der, se: der };
+            pintor.rect_filled(*r, esquinas, col);
+        }
+        // Una línea fina del color del panel separa un color del siguiente.
+        for par in dibujo.windows(2) {
+            let x = par[1].1.min.x;
+            pintor.line_segment([egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)], Stroke::new(1.5, PANEL));
+        }
+        if let Some(c) = encima {
+            resp.on_hover_ui_at_pointer(|ui| ayuda_cat(ui, c, d));
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for c in Cat::TODAS {
+                let bytes = d.cats[c as usize];
+                if bytes < d.total / 200 {
+                    continue; // menos del 0,5 %
+                }
+                icono(ui, c, 16.0);
+                ui.label(format!("{}  {}", c.nombre(), tamano(bytes)));
+                ui.label(RichText::new(format!("{} %", bytes * 100 / d.total.max(1))).color(SUAVE));
+                ui.add_space(14.0);
+            }
+        });
+    });
+}
+fn vista_escaneando(ui: &mut egui::Ui, p: &Progreso) {
+    ui.add_space(70.0);
+    ui.vertical_centered(|ui| {
+        dibujar_logo(ui, 72.0);
+        ui.add_space(14.0);
+        ui.label(RichText::new("Escaneando el equipo…").size(24.0).strong());
+        ui.label(
+            RichText::new(format!("{} archivos · {} revisados", numero(p.archivos.load(Relaxed)), tamano(p.bytes.load(Relaxed))))
+                .size(15.0)
+                .color(ACENTO),
+        );
+        let mut actual = p.texto();
+        if actual.chars().count() > 90 {
+            actual = format!("…{}", actual.chars().rev().take(88).collect::<Vec<_>>().into_iter().rev().collect::<String>());
+        }
+        ui.label(RichText::new(actual).size(11.0).color(SUAVE));
+        ui.add_space(16.0);
+        if ui.button("Cancelar").clicked() {
+            p.cancelar.store(true, Relaxed);
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Marca {
+    No,
+    Parcial,
+    Si,
+}
+
+/// Casilla con tres estados: vacía, marcada (verde) o «algunos» (raya amarilla en medio).
+fn casilla(ui: &mut egui::Ui, marca: Marca, activa: bool) -> egui::Response {
+    let sentido = if activa { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), sentido);
+    let caja = rect.shrink(1.0);
+    let (relleno, borde) = match marca {
+        Marca::Si => (ACENTO, ACENTO),
+        Marca::Parcial => (AMBAR.gamma_multiply(0.2), AMBAR),
+        Marca::No => (Color32::TRANSPARENT, if resp.hovered() { SUAVE } else { Color32::from_rgb(100, 116, 139) }),
+    };
+    let punto = |fx: f32, fy: f32| egui::pos2(caja.min.x + caja.width() * fx, caja.min.y + caja.height() * fy);
+    let pintor = ui.painter();
+    pintor.rect_filled(caja, 5.0, relleno);
+    pintor.rect_stroke(caja, 5.0, Stroke::new(1.5, borde), egui::StrokeKind::Inside);
+    match marca {
+        Marca::Si => {
+            let trazo = Stroke::new(2.2, Color32::BLACK);
+            pintor.line_segment([punto(0.22, 0.52), punto(0.42, 0.72)], trazo);
+            pintor.line_segment([punto(0.42, 0.72), punto(0.78, 0.30)], trazo);
+        }
+        Marca::Parcial => {
+            pintor.line_segment([punto(0.25, 0.5), punto(0.75, 0.5)], Stroke::new(2.6, AMBAR));
+        }
+        Marca::No => {}
+    }
+    resp
+}
+
+/// Flecha de desplegar: hacia abajo si está abierto, hacia la derecha si no.
+fn flecha(ui: &mut egui::Ui, abierto: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    let c = rect.center();
+    let color = if resp.hovered() { TEXTO } else { SUAVE };
+    let trazo = Stroke::new(2.0, color);
+    let pts = if abierto {
+        [egui::pos2(c.x - 5.0, c.y - 2.5), egui::pos2(c.x, c.y + 3.0), egui::pos2(c.x + 5.0, c.y - 2.5)]
+    } else {
+        [egui::pos2(c.x - 2.5, c.y - 5.0), egui::pos2(c.x + 3.0, c.y), egui::pos2(c.x - 2.5, c.y + 5.0)]
+    };
+    ui.painter().line_segment([pts[0], pts[1]], trazo);
+    ui.painter().line_segment([pts[1], pts[2]], trazo);
+    resp
+}
+
+/// Una tarjeta que cambia de color cuando está seleccionada.
+fn tarjeta_sel<R>(ui: &mut egui::Ui, seleccionada: bool, contenido: impl FnOnce(&mut egui::Ui) -> R) -> egui::Response {
+    egui::Frame::new()
+        .fill(if seleccionada { SEL_FONDO } else { PANEL })
+        .stroke(Stroke::new(1.0, if seleccionada { ACENTO.gamma_multiply(0.7) } else { BORDE }))
+        .corner_radius(12.0)
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            contenido(ui)
+        })
+        .response
+}
+
+fn explicacion(grupo: &str) -> &'static str {
+    match grupo {
+        "Cachés de programas" => "Los programas las vuelven a crear solos",
+        "Archivos temporales" => "Algún programa abierto puede estar usándolos",
+        "Compilaciones y dependencias de proyectos" => "Se regeneran al compilar o con npm install",
+        "Papelera" => "Lo que ya habías tirado",
+        "Restos de programas desinstalados" => "Datos de programas que ya no encuentro instalados: revísalos",
+        "Versiones antiguas de programas" => "Ya tienes una versión más nueva",
+        "Emuladores de Android" => "Móviles virtuales que no abres desde hace tiempo",
+        _ => "Llevan meses sin tocarse: revísalos",
+    }
+}
+
+/// Las propuestas agrupadas: cada grupo se puede marcar entero, desplegar y elegir elemento a elemento.
+fn vista_grupos(ui: &mut egui::Ui, props: &mut [Propuesta], abiertos: &mut HashSet<&'static str>) {
+    let mut grupos: Vec<(&'static str, Vec<usize>, u64)> = Vec::new();
+    for (i, p) in props.iter().enumerate() {
+        let g = p.grupo();
+        match grupos.iter_mut().find(|x| x.0 == g) {
+            Some(x) => {
+                x.1.push(i);
+                x.2 += p.bytes;
+            }
+            None => grupos.push((g, vec![i], p.bytes)),
+        }
+    }
+    grupos.sort_by_key(|g| std::cmp::Reverse(g.2));
+
+    for (nombre, idx, total) in grupos {
+        let pendientes: Vec<usize> = idx.iter().copied().filter(|&i| props[i].hecho.is_none()).collect();
+        let marcadas = pendientes.iter().filter(|&&i| props[i].marcada).count();
+        let bytes_marcados: u64 = pendientes.iter().filter(|&&i| props[i].marcada).map(|&i| props[i].bytes).sum();
+        let estado = if marcadas == 0 {
+            Marca::No
+        } else if marcadas == pendientes.len() {
+            Marca::Si
+        } else {
+            Marca::Parcial
+        };
+        let abierto = abiertos.contains(nombre);
+        let mut alternar = false;
+
+        tarjeta_sel(ui, estado != Marca::No, |ui| {
+            ui.horizontal(|ui| {
+                if casilla(ui, estado, !pendientes.is_empty()).clicked() {
+                    let nuevo = estado != Marca::Si;
+                    for &i in &pendientes {
+                        props[i].marcada = nuevo;
+                    }
+                }
+                let seleccion = if marcadas > 0 {
+                    format!("{marcadas} seleccionado(s): {}", tamano(bytes_marcados))
+                } else {
+                    "ninguno seleccionado".to_string()
+                };
+                let titulo = ui
+                    .vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let t = ui.add(egui::Label::new(RichText::new(nombre).size(16.0).strong()).sense(egui::Sense::click()));
+                        ui.label(
+                            RichText::new(format!("{} · {} elemento(s) · {seleccion}", explicacion(nombre), idx.len()))
+                                .size(12.0)
+                                .color(SUAVE),
+                        );
+                        t
+                    })
+                    .inner;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if flecha(ui, abierto).clicked() {
+                        alternar = true;
+                    }
+                    ui.label(RichText::new(tamano(total)).size(18.0).strong().color(ACENTO));
+                });
+                if titulo.clicked() {
+                    alternar = true;
+                }
+                if titulo.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            });
+            if abierto {
+                ui.add_space(8.0);
+                for &i in &idx {
+                    fila_hija(ui, &mut props[i]);
+                }
+            }
+        });
+        if alternar {
+            if abierto {
+                abiertos.remove(nombre);
+            } else {
+                abiertos.insert(nombre);
+            }
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn fila_hija(ui: &mut egui::Ui, p: &mut Propuesta) {
+    let hecha = p.hecho.is_some();
+    egui::Frame::new()
+        .fill(if p.marcada { Color32::from_rgb(25, 72, 65) } else { FONDO })
+        .corner_radius(8.0)
+        .inner_margin(9.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if casilla(ui, if p.marcada { Marca::Si } else { Marca::No }, !hecha).clicked() {
+                    p.marcada = !p.marcada;
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tamano(p.bytes)).size(15.0).strong().color(ACENTO));
+                        ui.label(RichText::new(&p.titulo).strong());
+                        if p.riesgo == Riesgo::Revisar {
+                            pastilla(ui, "REVISAR", AMBAR);
+                        }
+                    });
+                    ui.label(RichText::new(&p.motivo).size(12.0).color(SUAVE));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(p.ruta().display().to_string()).size(11.0).color(SUAVE)).truncate());
+                        if !hecha && ui.small_button("Abrir").clicked() {
+                            abrir_en_explorador(p.ruta());
+                        }
+                    });
+                    if let Some((liberado, queda)) = p.hecho {
+                        let texto = if queda == 0 {
+                            format!("Borrado: {}", tamano(liberado))
+                        } else {
+                            format!("Borrado {} · quedan {} en uso", tamano(liberado), tamano(queda))
+                        };
+                        ui.colored_label(ACENTO, texto);
+                    }
+                });
+            });
+        });
+    ui.add_space(3.0);
+}
