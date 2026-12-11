@@ -260,11 +260,14 @@ mod pruebas {
 
     #[test]
     fn juegos_de_biblioteca() {
-        assert!(es_juego_de_biblioteca(Path::new(r"C:\Program Files\Epic Games\Fortnite")));
-        assert!(es_juego_de_biblioteca(Path::new(r"D:\SteamLibrary\steamapps\common\Hades")));
-        assert!(!es_juego_de_biblioteca(Path::new(r"C:\Program Files\Epic Games")));
-        assert!(!es_juego_de_biblioteca(Path::new(r"D:\SteamLibrary\steamapps\common")));
-        assert!(!es_juego_de_biblioteca(Path::new(r"C:\Program Files\Mozilla Firefox")));
+        // Con el separador de cada sistema (una ruta de Windows escrita a mano no lo es en Linux ni en macOS).
+        let r = |partes: &[&str]| partes.iter().collect::<PathBuf>();
+        assert!(es_juego_de_biblioteca(&r(&["C:", "Program Files", "Epic Games", "Fortnite"])));
+        assert!(es_juego_de_biblioteca(&r(&["D:", "SteamLibrary", "steamapps", "common", "Hades"])));
+        assert!(es_juego_de_biblioteca(&r(&["home", "ana", ".local", "share", "Steam", "steamapps", "common", "Hades"])));
+        assert!(!es_juego_de_biblioteca(&r(&["C:", "Program Files", "Epic Games"])));
+        assert!(!es_juego_de_biblioteca(&r(&["D:", "SteamLibrary", "steamapps", "common"])));
+        assert!(!es_juego_de_biblioteca(&r(&["C:", "Program Files", "Mozilla Firefox"])));
     }
 
     #[test]
