@@ -1,0 +1,54 @@
+# Al subir una etiqueta v* (ej. v0.2.0) compila Bristle para Windows, macOS y Linux
+# y publica los ejecutables en una Release, cada uno con su huella .sha256.
+# Bristle usa estos archivos para actualizarse solo: no cambies sus nombres.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  compilar:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: bristle.exe, asset: bristle-x86_64-pc-windows-msvc.exe }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, bin: bristle, asset: bristle-x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin, bin: bristle, asset: bristle-aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin, bin: bristle, asset: bristle-x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: La etiqueta coincide con la versión de Cargo.toml
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "Cargo.toml dice $v pero la etiqueta es $GITHUB_REF_NAME"; exit 1; }
+      - name: Librerías gráficas (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test
+        if: matrix.target != 'x86_64-apple-darwin'
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Preparar archivos
+        shell: bash
+        run: |
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.asset }}
+          if command -v sha256sum >/dev/null; then sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256; else shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256; fi
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+      # La licencia y los avisos de terceros acompañan a los ejecutables (una sola vez).
+      - uses: softprops/action-gh-release@v3
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          files: |
+            LICENSE
+            THIRD-PARTY-NOTICES.md

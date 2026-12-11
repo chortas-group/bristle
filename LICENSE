@@ -1,0 +1,90 @@
+# Licencia de Bristle
+
+**Versión de la licencia:** 1.0
+**Fecha de emisión:** 11 de diciembre de 2026
+
+| | |
+|---|---|
+| Programa | Bristle |
+| Titular | Chortas Group |
+| Autor | Manuel Martínez Ramón, «chortas» ([ch0rtas](https://github.com/ch0rtas) en GitHub) |
+| Contacto | admin@chortas.com |
+| Repositorio oficial | https://github.com/chortas-group/bristle |
+| Web oficial | https://chortas.com |
+
+El código de Bristle es público para que cualquiera pueda ver qué hace y comprobar que es seguro. Que sea público **no significa que sea libre**: esta licencia dice qué se puede hacer con él y qué no. Lo que no se permite expresamente queda reservado al titular.
+
+## 1. Qué cubre
+
+Esta licencia se aplica a todo lo que contiene el repositorio oficial y a los programas que se publican desde él: código fuente, ejecutables, diseño de la interfaz, iconos, logotipos, textos y documentación (en adelante, «Bristle»).
+
+## 2. Propiedad
+
+Todos los derechos de propiedad intelectual e industrial sobre Bristle pertenecen al titular. El autor conserva siempre el reconocimiento de su autoría. Publicar el código no supone cederlos ni renunciar a ellos.
+
+## 3. Usar el programa (permitido)
+
+Cualquier persona o empresa puede, gratis:
+
+- Descargar Bristle desde el repositorio oficial o desde la web oficial.
+- Instalarlo y usarlo en sus propios equipos, también en el trabajo.
+- Enlazar a las páginas oficiales de descarga.
+
+No se puede vender, alquilar ni volver a publicar el programa en otras páginas, tiendas o repositorios, ni distribuirlo junto con otros productos sin permiso por escrito del titular.
+
+## 4. Usar el código fuente (permitido)
+
+Se permite:
+
+- Leer, estudiar y auditar el código.
+- Compilarlo para usarlo uno mismo, sin distribuir el resultado.
+- Hacer un *fork* en GitHub y modificarlo **solo** para preparar contribuciones al repositorio oficial (*pull requests*).
+
+## 5. Lo que no se permite
+
+Salvo permiso por escrito del titular, queda prohibido:
+
+1. Publicar o distribuir versiones modificadas o derivadas de Bristle fuera del repositorio oficial.
+2. Copiar o reutilizar el código, el diseño o los recursos, enteros o en parte, en cualquier otro proyecto, gratuito o comercial.
+3. Incorporar Bristle o partes de él en otro programa, producto o servicio, incluido ofrecerlo como servicio en línea.
+4. Quitar, ocultar o cambiar los avisos de autoría, de titularidad o de esta licencia.
+5. Usar los nombres «Bristle» o «Chortas», o sus logotipos, para identificar otros productos o para dar a entender que el titular los respalda.
+6. Usar el código para entrenar, ajustar o evaluar modelos de inteligencia artificial.
+
+## 6. Contribuciones
+
+Quien envía una contribución (código, diseño, textos, traducciones…) al repositorio oficial:
+
+- Declara que es obra suya o que tiene derecho a aportarla.
+- Concede al titular una licencia mundial, gratuita, perpetua, irrevocable y no exclusiva para usarla, modificarla, distribuirla, sublicenciarla y publicarla bajo esta licencia o bajo otra que el titular decida.
+- Acepta que la contribución forma parte de Bristle y queda sujeta a esta licencia.
+
+La autoría de cada contribución queda reconocida en el historial del repositorio.
+
+## 7. Componentes de terceros
+
+Bristle usa bibliotecas de otros autores, que conservan sus propias licencias. Esta licencia no cambia esos derechos.
+
+## 8. Sin garantía
+
+Bristle se ofrece **tal cual**, sin garantía de ningún tipo. Es un programa que puede borrar archivos y cerrar programas. Siempre enseña lo que va a hacer y pide confirmación: la decisión final es del usuario, que debe revisar lo que acepta y tener copias de seguridad de lo importante.
+
+En la medida en que la ley lo permita, ni el titular ni el autor ni los colaboradores responden de pérdidas de datos ni de otros daños, directos o indirectos, derivados del uso de Bristle o de no poder usarlo. Esto no limita la responsabilidad por dolo o culpa grave ni los derechos que la ley reconoce a los consumidores y que no se pueden excluir.
+
+## 9. Fin de los permisos
+
+Quien incumple esta licencia pierde de forma automática los permisos que le da, y debe dejar de usar Bristle y borrar las copias que tenga. El titular podrá ejercer las acciones legales que correspondan.
+
+## 10. Cambios en la licencia
+
+El titular puede publicar nuevas versiones de esta licencia en el repositorio oficial. Cada versión de Bristle se rige por la licencia que la acompaña.
+
+## 11. Ley aplicable y tribunales
+
+Esta licencia se rige por la ley española. Cualquier disputa se resolverá ante los juzgados y tribunales españoles que correspondan según la ley.
+
+## 12. Contacto
+
+Para permisos, dudas o avisos sobre esta licencia: **admin@chortas.com**.
+
+© 2026 Chortas Group. Todos los derechos reservados.
