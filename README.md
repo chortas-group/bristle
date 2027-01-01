@@ -94,6 +94,6 @@ El flujo `release` compila los cuatro ejecutables (`bristle-x86_64-pc-windows-ms
 Las instalaciones consultan las Releases de este repositorio sin credenciales, así que tiene que seguir siendo público.
 ## Licencia
 
-© 2026 Chortas Group. Creado por Manuel Martínez Ramón ([ch0rtas](https://github.com/ch0rtas)).
+© 2026-actualidad Chortas Group. Creado por Manuel Martínez Ramón ([ch0rtas](https://github.com/ch0rtas)).
 
 El código es visible pero **no es libre**: puedes descargar y usar Bristle gratis, también en el trabajo, y leer o auditar el código. No puedes copiarlo, reutilizarlo en otros proyectos ni publicar versiones modificadas fuera de este repositorio. Las contribuciones se hacen con *pull requests* aquí. Los nombres «Bristle» y «Chortas» y sus logotipos no se pueden usar para otros productos. Los detalles están en [LICENSE](LICENSE). Las bibliotecas de terceros que usa Bristle mantienen sus propias licencias: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Para permisos o dudas: admin@chortas.com.

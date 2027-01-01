@@ -22,7 +22,7 @@ use crate::logo;
 use crate::ram::{Grupo, Memoria, Ram};
 use crate::reglas::{self, Cat, Informe, Propuesta, ResumenDisco, Riesgo};
 use crate::update::{Actualizador, Estado};
-use crate::util::{Lugares, VERSION, abrir_en_explorador, dias_desde, en_uso, hace, numero, tamano};
+use crate::util::{Lugares, VERSION, abrir_en_explorador, anio_actual, dias_desde, en_uso, hace, numero, tamano};
 
 // Paleta: oscura, con un único color de acento (el verde del logo).
 const FONDO: Color32 = Color32::from_rgb(11, 15, 25);
@@ -2415,7 +2415,7 @@ fn vista_acerca(ui: &mut egui::Ui, logo: &egui::TextureHandle) {
             });
         });
         ui.add_space(10.0);
-        ui.label(RichText::new("Creado por Manuel Martínez Ramón (chortas) · © 2026 Chortas Group").size(12.0).color(SUAVE));
+        ui.label(RichText::new(format!("Creado por Manuel Martínez Ramón (chortas) · © {} Chortas Group", anio_actual())).size(12.0).color(SUAVE));
         ui.label(RichText::new("Código visible, no libre: puedes usar el programa gratis, pero no copiar ni redistribuir el código. Detalles en la licencia del repositorio.").size(12.0).color(SUAVE));
         ui.horizontal(|ui| {
             ui.hyperlink_to(RichText::new("Licencia").size(12.0), "https://github.com/chortas-group/bristle/blob/main/LICENSE");
